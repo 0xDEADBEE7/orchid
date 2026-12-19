@@ -191,11 +191,94 @@ fn inherited_parents_register_only_in_their_own_store_and_explicit_ids_win() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn configure_family(root: &Path, listener: &std::net::TcpListener) {
+fn configure_connection(root: &Path, listener: &std::net::TcpListener) {
     orchid::config::init(root).unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let connection = json!({"interface":"openai", "base_url":endpoint, "model":"local"});
     fs::write(root.join("connections/test.json"), connection.to_string()).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn bash_session(root: &Path, listener: &std::net::TcpListener) -> String {
+    configure_connection(root, listener);
+    let agent = json!({"prompt":"default", "connection":"test", "tools":["bash"]});
+    fs::write(root.join("agents/default.json"), agent.to_string()).unwrap();
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let created = cli(root, &["create", "--working-dir", work.to_str().unwrap()]);
+    created["id"].as_str().unwrap().to_owned()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn bash_result(root: &Path, id: &str, listener: &std::net::TcpListener, cmd: &str) -> Value {
+    let function = json!({"name":"bash", "arguments":json!({"cmd":cmd}).to_string()});
+    let call = json!({"index":0, "id":"probe", "function":function});
+    answer(listener, json!({"tool_calls":[call]}));
+    let request = answer(listener, json!({"content":"finished"}));
+    cli(root, &["await", id, "--timeout", "5"]);
+    let result = request["messages"].as_array().unwrap().last().unwrap();
+    result["content"].clone()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn inherited_path_works_without_any_shell_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = &dir.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = bash_session(root, &listener);
+    let bin = root.join("my tools");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("some-command"), "#!/bin/sh\necho inherited\n").unwrap();
+    super::set_executable(&bin.join("some-command"));
+    fs::write(bin.join("private"), "secret").unwrap();
+    let output = super::cli_command(BIN, root)
+        .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+        .args(["send", "--id", &id, "start"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let cmd = r#"some-command; cat "$HOME/my tools/private" 2>/dev/null || echo denied"#;
+    assert_eq!(
+        bash_result(root, &id, &listener, cmd),
+        "inherited\ndenied\n"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_existing_session_picks_up_global_bash_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = &dir.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = bash_session(root, &listener);
+    // The CLI helper sets HOME to this temporary root. Only the worker's
+    // trusted setup can read .bashrc, and only a Bash call should run it.
+    let config = json!({"bash_setup":{"file":"~/.bashrc"}, "bash_read_only":["~/.gitconfig"]});
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    fs::write(root.join(".gitconfig"), "allowed\n").unwrap();
+    let setup = "echo called >> seen\nunset NO_PROXY\nexport RC_VALUE=ready";
+    fs::write(root.join(".bashrc"), setup).unwrap();
+    cli(root, &["send", "--id", &id, "start"]);
+    let cmd = r#"
+        echo "$RC_VALUE:${NO_PROXY-unset}"
+        cat "$HOME/.gitconfig"
+        cat "$HOME/.bashrc" 2>/dev/null || echo denied
+    "#;
+    assert_eq!(
+        bash_result(root, &id, &listener, cmd),
+        "ready:unset\nallowed\ndenied\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("seen")).unwrap(), "called\n");
+    assert_eq!(
+        metadata(root, &id)["agent"]["workspace"],
+        json!([root.join("work")])
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn configure_family(root: &Path, listener: &std::net::TcpListener) {
+    configure_connection(root, listener);
     let parent =
         json!({"prompt":"default", "connection":"test", "tools":["bash"], "workspace":["."]});
     let child = json!({"prompt":"default", "hooks":{"on-event":[{"script":"reply.sh"}]}});

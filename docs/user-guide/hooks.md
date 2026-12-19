@@ -65,8 +65,10 @@ The envelope's `version` describes the hook format. The child's
 
 Hooks receive `ORCHID_CONFIG`, `ORCHID_SESSION_ID`,
 `ORCHID_HOOK_EVENT`, `ORCHID_HOOK_DEPTH`, and `BASH_ENV` when the root has an
-`env.bash`, which a bash hook runs first (see
-[Shell setup](configuration.md#shell-setup)). Hooks run in the session's working
+`env.bash`, which a Bash hook runs first. The global
+[`bash_setup`](configuration.md#trusted-setup-before-the-sandbox) and
+[`bash_read_only`](configuration.md#programs-on-path-and-read-only-files)
+settings only affect the Bash tool. Hooks run in the session's working
 directory (the config root if none). Script paths are relative to the config
 root; a bare name not found there is looked up on `PATH`.
 

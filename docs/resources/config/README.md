@@ -11,7 +11,7 @@ orchid --config ./config agent
 
 ## Contents
 
-- `config.json` — root settings.
+- `config.json` — root settings, including optional [trusted Bash setup](../../user-guide/configuration.md#trusted-setup-before-the-sandbox) and [read-only paths](../../user-guide/configuration.md#programs-on-path-and-read-only-files) for every agent.
 - `agents/default.json` — a child using this agent sends a report that starts a turn on an idle parent.
 - `agents/sub-agent.json` — sends a report with `--no-run` so an idle parent can stay idle.
 - `hooks/` — both notification scripts require `jq` and executable permissions.

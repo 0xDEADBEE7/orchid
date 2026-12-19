@@ -3,7 +3,7 @@
 A configuration root (default `~/.config/orchid`, or `--config DIR`) holds:
 
 ```text
-config.json              {"log_level": "info", "hooks": {...}}   hooks here run for every agent
+config.json              global log_level, hooks, bash_setup and bash_read_only
 agents/<name>.json       one file per agent
 prompts/<name>.md        system prompts (.txt also accepted)
 connections/<name>.json  LLM endpoints
@@ -121,33 +121,112 @@ terminates with those messages saved. A later `send` can resume the session.
 
 ## Shell setup
 
-The `bash` tool runs each command in a new `/bin/bash -c`, which reads no rc file,
-so the agent's commands don't get what your `~/.bashrc` sets up. Put that in
-`env.bash` in the root, and orchid sets `BASH_ENV` to it for tool commands and
-hooks. bash then runs it before each tool command and each bash hook, and at
-the start of any bash script they start. A hook needs `#!/bin/bash` or
-`#!/usr/bin/env bash`: bash run as `sh` ignores `BASH_ENV`. orchid looks for
-the file each time, so a change applies from the next command, in running
-sessions too.
+The `bash` tool starts a fresh `/bin/bash -c` for each command. It skips
+interactive startup files by default.
+
+### Trusted setup before the sandbox
+
+To source a file for every agent with the Bash tool, add `bash_setup` to the
+global `config.json` (default `~/.config/orchid/config.json`).
+
+```json
+{"bash_setup": {"file": "~/.bashrc"}}
+```
+
+The setup shell defaults to `bash` (`/bin/bash`). To source Zsh syntax with
+`/bin/zsh`, use the following setting.
+
+```json
+{"bash_setup": {"file": "~/.zshrc", "shell": "zsh"}}
+```
+
+Orchid expands `~/` using `HOME` and resolves relative paths from the config
+root. Each worker reads the setting at startup, including for existing
+sessions. Before each allowed Bash call, a separate non-interactive shell
+sources the file from its directory **outside the tool sandbox**. It can
+source other files and run setup programs with the worker's permissions.
+Hooks and file tools skip this step.
+
+The command still runs in Bash in the session's working directory with the
+usual [workspace rules](#workspace). It inherits exports and respects
+`unset`. Orchid sets its own session variables and controls `BASH_ENV`.
+To make a Bash function available, use `export -f name`. Aliases, local
+variables and Zsh functions stay in the setup shell.
+
+If your rc file returns early in non-interactive shells or starts a terminal
+UI, point `file` at a small script containing just the exports you need.
+Orchid discards setup output. A missing file, a nonzero return or an early
+`exit` stops the tool call before the command runs.
+
+**Use trusted files only.** Keep `config.json`, the startup file and anything
+it loads outside directories the agent can edit. Use `--working-dir` to keep
+the config root out of the workspace. The model can read exported values
+and include them in session history.
+
+### Programs on PATH and read-only files
+
+Before each Bash command, Orchid uses the worker's `PATH` with any changes
+from `bash_setup`. Bash searches it in order. For example, to prefer Homebrew
+Git over Apple's Git on an Apple Silicon Mac, put this in the trusted file.
 
 ```bash
-# env.bash: run before every agent command.
-case ":$PATH:" in
-  *":$HOME/.local/bin:"*) ;;
-  *) export PATH="$HOME/.local/bin:$PATH" ;;
-esac
+export PATH="/opt/homebrew/bin:$PATH"
+```
+
+Orchid lets Bash and its children read and run executable files directly
+in those directories, including symlink targets. A newly installed program
+is available on the next call. This does not expose adjacent data files or
+subdirectories. Empty and relative entries and paths inside a writable
+workspace use existing access. Changing `PATH` in `env.bash` or in the
+command changes lookup order without expanding access.
+
+Some programs also need libraries, configuration or data outside the
+[standard runtime paths](../feat/session-children-and-workspaces/where-tools-can-operate.md#bash).
+For example, to let Git read your identity, add `bash_read_only` to the
+global `config.json`.
+
+```json
+{
+  "bash_setup": {"file": "~/.bashrc"},
+  "bash_read_only": ["~/.gitconfig"]
+}
+```
+
+Each entry must be an existing file or directory. Orchid resolves links,
+expands `~/` using `HOME` and resolves relative paths from the config root.
+An invalid entry stops the call before setup. **Every Bash-enabled agent
+can read the entire file or directory tree**, including any secrets in it.
+Prefer individual files when possible. These settings grant no extra
+writes, leave existing workspace access in place and do not affect
+`fs_read` or `fs_edit`.
+
+### Bash setup inside the workspace
+
+For setup in the command shell itself, put `env.bash` in the config root.
+Orchid sets `BASH_ENV` to this file for tool commands and hooks. The Bash
+tool reads it **inside the sandbox**, after any `bash_setup` exports.
+Bash hooks and nested Bash scripts also read it when they start. Use
+`#!/bin/bash` or `#!/usr/bin/env bash` for a hook that needs this setup.
+Bash invoked as `sh` ignores `BASH_ENV`. Orchid checks for the file on each
+call, so a change applies from the next command, even in running sessions.
+
+If you select `env.bash` itself as `bash_setup.file`, Orchid sources it
+once before the sandbox and skips `BASH_ENV` for the tool and its children.
+Bash hooks keep their usual `env.bash` behavior.
+
+```bash
+# env.bash runs in the command shell.
 export LANG=en_US.UTF-8
+project_root() { git rev-parse --show-toplevel; }
 ```
 
 - Keep it quiet. Whatever it prints lands in the tool result the model sees.
-- Keep it quick: it runs before every command.
+- Keep it quick. It runs before every command.
 - Write for the system Bash. macOS's own is 3.2,
   with no associative arrays or `${x,,}`.
-- Make it safe to run twice. A script the agent runs runs it again, so add to
-  `PATH` only what isn't there, as above.
+- Make it safe to run twice. Nested Bash scripts can read it again.
 - Orchid allows the shell to read `env.bash` itself. Any extra files it
-  sources and commands added to `PATH` still need to be accessible.
-  Put shared settings in `env.bash` and have `~/.bashrc` source it.
+  sources must be accessible in the workspace or through a read-only grant.
 - The model can see everything it exports, by running `env`, and that can end
   up in the session's events. Only export secrets the agent needs.
 

@@ -7,18 +7,21 @@ mod http;
 mod workspace;
 
 fn run(binary: &str, root: &std::path::Path, args: &[&str]) -> std::process::Output {
+    cli_command(binary, root).args(args).output().unwrap()
+}
+
+fn cli_command(binary: &str, root: &std::path::Path) -> Command {
     // Keep the developer's CA bundle and any enclosing orchid session out of the test.
     // Proxy variables would also take requests meant for local test servers.
-    Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .env_remove("ORCHID_CA_BUNDLE")
         .env_remove("ORCHID_SESSION_ID")
         .env("HOME", root)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .arg("--config")
-        .arg(root)
-        .args(args)
-        .output()
-        .unwrap()
+        .arg(root);
+    command
 }
 
 #[test]

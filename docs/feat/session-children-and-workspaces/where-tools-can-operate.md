@@ -44,6 +44,18 @@ workspace and that the saved roots still resolve to themselves. The
 `/bin/bash` and its subprocesses. Reads and writes through redirection
 and programs started by the shell also encounter these rules.
 
+With [global `bash_setup`](../../user-guide/configuration.md#trusted-setup-before-the-sandbox),
+a separate shell sources a trusted file before the command runs. This
+shell has the worker's filesystem access. The command inherits its exports.
+Sourcing the file does not itself grant access to it or its directory.
+
+Orchid [uses the resulting `PATH`](../../user-guide/configuration.md#programs-on-path-and-read-only-files)
+to grant read and execute access to programs and their symlink targets.
+It skips empty and relative entries and directories in writable workspaces.
+The sandbox is in place before a separate `env.bash` or the command runs.
+The global `bash_read_only` setting adds individual files or directory trees
+for tools that need more data. Neither mechanism adds writable roots.
+
 | Platform | Requirements and limits |
 |---|---|
 | macOS | Uses [`/usr/bin/sandbox-exec`](https://keith.github.io/xcode-man-pages/sandbox-exec.1.html). A process already inside a sandbox may be unable to install a second profile. |
@@ -59,11 +71,15 @@ outer CLI with `--parent` on `create`.
 
 ### Limits to consider
 
-- The shell needs system programs, libraries and device files. Orchid
-  permits runtime access to selected system paths, the Orchid executable
-  and the optional `env.bash` file. An entry on `PATH` alone does not
-  grant access to a custom toolchain. Running Orchid commands in the
-  shell also requires access to the relevant config and session files.
+- Orchid allows selected system programs, libraries, device files, the
+  Orchid executable and the optional `env.bash` file. Running Orchid
+  commands in the shell also requires the relevant config and session files.
+- On macOS, system runtime paths include the Command Line Tools and Xcode
+  developer directories and the existing `xcrun_db` cache file. When
+  `PATH` uses programs from the Homebrew Cellar under `/opt/homebrew` or
+  `/usr/local`, the shell can read that Cellar for packages and libraries.
+  This leaves Homebrew's `etc` and `var` directories private. Denied reads
+  look like missing files so programs can skip optional configuration.
 - Filesystem rules leave networking and inherited environment variables
   available. Some operations can succeed outside the workspace even if
   reading or writing file content fails. For example, [Landlock's limits](https://man7.org/linux/man-pages/man7/landlock.7.html#CAVEATS)

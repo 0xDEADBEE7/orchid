@@ -27,13 +27,38 @@ pub enum Credential {
 pub struct Config {
     #[serde(default)]
     pub log_level: Option<String>,
+    /// Trusted shell setup for the Bash tool, before workspace confinement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bash_setup: Option<BashSetup>,
+    /// Additional files and directories the Bash tool can read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bash_read_only: Vec<PathBuf>,
     /// Hooks that run for every agent.
     #[serde(default)]
     pub hooks: HookMap,
 }
 
-/// The optional shell setup in the root that bash runs before each tool
-/// command and bash hook ([`Settings::child_env`]).
+/// A trusted startup file for the global Bash tool environment.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BashSetup {
+    /// Absolute, relative to the configuration root, or under ~/.
+    pub file: PathBuf,
+    /// Interpreter for the file. Tool commands still use /bin/bash.
+    #[serde(default)]
+    pub shell: SetupShell,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SetupShell {
+    #[default]
+    Bash,
+    Zsh,
+}
+
+/// Optional BASH_ENV for Bash commands and hooks ([`Settings::child_env`]).
+/// The tool skips a second load when this file is also the trusted setup.
 pub const ENV_FILE: &str = "env.bash";
 
 /// Hook scripts by event name, run in order.
@@ -70,6 +95,9 @@ pub struct Connection {
 pub struct Settings {
     pub root: PathBuf,
     pub log_level: String,
+    /// Global setup from config.json, never copied into a session's agent.
+    pub bash_setup: Option<BashSetup>,
+    pub bash_read_only: Vec<PathBuf>,
     /// Global hooks from config.json.
     pub hooks: HookMap,
     /// The agent in effect: the default agent, or a session's own copy.
@@ -163,6 +191,8 @@ impl Settings {
             agent: read_json(&root.join("agents/default.json")).unwrap_or_default(),
             root,
             log_level: config.log_level.unwrap_or_else(|| "info".into()),
+            bash_setup: config.bash_setup,
+            bash_read_only: config.bash_read_only,
             hooks: config.hooks,
             session: None,
         })

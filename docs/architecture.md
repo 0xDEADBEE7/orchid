@@ -32,7 +32,12 @@ before contacting the provider and use the same prompt for requests and
 token estimates throughout the worker's lifetime. Tool dispatch uses the
 worker's snapshot of [`agent.workspace`](user-guide/configuration.md#workspace).
 Orchid checks resolved file paths and applies filesystem rules to Bash and
-its descendants. Hooks are trusted scripts that run separately.
+its descendants. The optional global [`bash_setup`](user-guide/configuration.md#trusted-setup-before-the-sandbox)
+runs separately with the worker's permissions. It supplies the environment
+for the confined shell and never receives the model's command. Before each
+call the launcher grants read and execute access to [programs on the resulting
+`PATH` and global `bash_read_only` entries](user-guide/configuration.md#programs-on-path-and-read-only-files).
+Hooks run separately as trusted scripts.
 
 ## Auto-compaction
 
