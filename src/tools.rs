@@ -141,11 +141,20 @@ fn require(settings: &Settings, tool: &str) -> io::Result<()> {
 fn safe_path_at(input: &str, base: &Path) -> io::Result<PathBuf> {
     let path = base.join(input);
     let base = base.canonicalize()?;
-    let candidate = path
+    let mut candidate = path
         .parent()
         .unwrap_or(&path)
         .canonicalize()?
         .join(path.file_name().ok_or_else(|| invalid("path is empty"))?);
+    // A symbolic link is checked where it points, so it can't lead outside.
+    if candidate
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        candidate = candidate
+            .canonicalize()
+            .map_err(|_| invalid("path is a broken symbolic link"))?;
+    }
     if candidate.starts_with(&base) {
         Ok(candidate)
     } else {

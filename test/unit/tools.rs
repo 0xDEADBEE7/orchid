@@ -45,6 +45,38 @@ fn file_tools_stay_inside_the_working_directory() {
 }
 
 #[test]
+fn file_tools_check_symbolic_links_where_they_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("file"), "inside").unwrap();
+    std::fs::write(dir.path().join("outside"), "secret").unwrap();
+    let link = |target: &std::path::Path, name: &str| {
+        std::os::unix::fs::symlink(target, root.join(name)).unwrap()
+    };
+    link(&root.join("file"), "inner");
+    link(&dir.path().join("outside"), "escape");
+    link(&dir.path().join("new"), "dangling");
+    let settings = with_tools(&root, &["fs_read", "fs_edit"]);
+    assert_eq!(
+        read(&settings, &["inner".into()]).unwrap(),
+        serde_json::json!({"inner":"inside"})
+    );
+    let edits = serde_json::json!([{"old_string":"secret","new_string":"changed"}]);
+    for name in ["escape", "dangling"] {
+        let read_error = read(&settings, &[name.into()]).unwrap_err();
+        assert_eq!(read_error.kind(), io::ErrorKind::InvalidInput, "{name}");
+        let edit_error = edit(&settings, name, &edits).unwrap_err();
+        assert_eq!(edit_error.kind(), io::ErrorKind::InvalidInput, "{name}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("outside")).unwrap(),
+        "secret"
+    );
+    assert!(!dir.path().join("new").exists());
+}
+
+#[test]
 fn fs_read_supports_batch_calls() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a"), "A").unwrap();
