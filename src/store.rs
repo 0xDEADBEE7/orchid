@@ -1,5 +1,5 @@
 //! Provides the store functionality.
-use crate::model::{Event, EventKind, LogRecord, Session, Status};
+use crate::model::{Event, EventKind, LogRecord, Metadata, Session, Status};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -39,11 +39,16 @@ impl Store {
 
     /// Loads data from persistent storage.
     pub fn load(&self, id: &str) -> io::Result<Session> {
-        let dir = self.path(id);
-        let metadata = serde_json::from_slice(&fs::read(dir.join("metadata.json"))?)
-            .map_err(io::Error::other)?;
-        let events = read_jsonl(&dir.join("events.jsonl"))?;
+        let metadata = self.metadata(id)?;
+        let events = read_jsonl(&self.path(id).join("events.jsonl"))?;
         Ok(Session { metadata, events })
+    }
+
+    /// Reads only a session's `metadata.json`. It is replaced atomically, so no
+    /// lock is needed, and nothing is created.
+    pub fn metadata(&self, id: &str) -> io::Result<Metadata> {
+        serde_json::from_slice(&fs::read(self.path(id).join("metadata.json"))?)
+            .map_err(io::Error::other)
     }
 
     /// Marks a session whose worker died as failed, answering any open tool
@@ -154,6 +159,14 @@ impl Store {
             })
             .collect::<Vec<_>>();
         Ok(sessions)
+    }
+
+    /// Lists every session's metadata without reading event streams; entries
+    /// without a valid `metadata.json` (e.g. stray directories) are skipped.
+    pub fn list_metadata(&self) -> io::Result<Vec<Metadata>> {
+        Ok(fs::read_dir(self.root.join("sessions"))?
+            .filter_map(|entry| self.metadata(entry.ok()?.file_name().to_str()?).ok())
+            .collect())
     }
 
     /// Performs the archive operation.

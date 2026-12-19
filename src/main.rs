@@ -155,18 +155,13 @@ fn session(store: &Store, settings: &Settings, args: &[String]) -> io::Result<St
     Ok(serde_json::json!({"id":id,"agent":name,"updated":true}).to_string())
 }
 
-/// Lists the available entries.
+/// Lists sessions' ids and labels, oldest first, reading only their metadata.
 fn list(store: &Store) -> io::Result<String> {
-    let mut sessions = store.list()?;
-    sessions.sort_by_key(|s| s.metadata.created_at);
+    let mut sessions = store.list_metadata()?;
+    sessions.sort_by_key(|metadata| metadata.created_at);
     let sessions: Vec<_> = sessions
         .into_iter()
-        .map(|session| {
-            serde_json::json!({
-                "id": session.metadata.id,
-                "label": session.metadata.label,
-            })
-        })
+        .map(|metadata| serde_json::json!({"id": metadata.id, "label": metadata.label}))
         .collect();
     serde_json::to_string(&serde_json::json!({"sessions":sessions})).map_err(io::Error::other)
 }

@@ -308,3 +308,42 @@ fn a_queued_run_request_continues_a_turn_but_never_a_failed_one() {
         (orchid::Status::Failed, None, 3)
     );
 }
+
+#[test]
+fn list_metadata_skips_entries_without_valid_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let session = Session::new(Some("kept".into()), None, None);
+    store.create(&session).unwrap();
+    let sessions = dir.path().join("sessions");
+    // A stray directory (e.g. left by a lock on an unknown id), a corrupt
+    // metadata file and a plain file.
+    std::fs::create_dir(sessions.join("stray")).unwrap();
+    std::fs::write(sessions.join("stray").join(".flock"), "").unwrap();
+    std::fs::create_dir(sessions.join("corrupt")).unwrap();
+    std::fs::write(sessions.join("corrupt").join("metadata.json"), "{").unwrap();
+    std::fs::write(sessions.join("notes.txt"), "").unwrap();
+    assert_eq!(store.list_metadata().unwrap(), [session.metadata]);
+}
+
+#[test]
+fn list_metadata_never_reads_event_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    session.append(Session::message("user", "hello".into()));
+    let id = session.metadata.id.clone();
+    store.create(&session).unwrap();
+    let events = dir.path().join("sessions").join(&id).join("events.jsonl");
+    let mut text = std::fs::read_to_string(&events).unwrap();
+    text.push_str("not json\n");
+    std::fs::write(&events, text).unwrap();
+    assert!(store.load(&id).is_err());
+    let ids: Vec<_> = store
+        .list_metadata()
+        .unwrap()
+        .into_iter()
+        .map(|metadata| metadata.id)
+        .collect();
+    assert_eq!(ids, [id]);
+}
