@@ -46,6 +46,23 @@ pub fn value(args: &[String], name: &str) -> Option<String> {
         })
 }
 
+/// Like [`value`], but a flag followed by nothing, or by another flag, is an
+/// error instead of being ignored or taking that flag as its value.
+pub fn checked_value(args: &[String], name: &str) -> io::Result<Option<String>> {
+    if let Some(at) = args.iter().position(|arg| arg == name) {
+        match args.get(at + 1) {
+            None => return Err(invalid(&format!("{name} requires a value"))),
+            Some(next) if next.starts_with("--") => {
+                let message =
+                    format!("{name} requires a value (use {name}=VALUE if it starts with --)");
+                return Err(invalid(&message));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(value(args, name))
+}
+
 /// Creates an invalid-input error.
 pub fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)

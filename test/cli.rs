@@ -2,6 +2,7 @@ use std::{fs, process::Command};
 
 fn run(binary: &str, root: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(binary)
+        .env_remove("ORCHID_SESSION_ID")
         .arg("--config")
         .arg(root)
         .args(args)
@@ -304,4 +305,77 @@ fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
     )
     .status
     .success());
+}
+
+/// Entries of `sessions/`, which only exists once a command has opened the store.
+fn session_entries(root: &std::path::Path) -> Vec<String> {
+    fs::read_dir(root.join("sessions"))
+        .map(|dir| {
+            dir.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn an_explicit_parent_must_be_an_existing_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    orchid::config::init(root).unwrap();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let create = |args: &[&str]| run(binary, root, &[&["create"], args].concat());
+    let parent: serde_json::Value = serde_json::from_slice(&create(&[]).stdout).unwrap();
+    let parent = parent["id"].as_str().unwrap().to_owned();
+    // A valid session outside sessions/, which only a path could reach.
+    fs::create_dir(root.join("outside")).unwrap();
+    fs::copy(
+        root.join("sessions").join(&parent).join("metadata.json"),
+        root.join("outside/metadata.json"),
+    )
+    .unwrap();
+    // Case-insensitive file systems would find the parent under this spelling.
+    let upper = parent.to_uppercase();
+
+    for args in [
+        &["--parent", "does-not-exist"][..],
+        &["--parent", upper.as_str()],
+        &["--parent", "--label", "x"],
+        &["--parent", "../outside"],
+        &["--parent=.."],
+        &["--parent="],
+        &["--label", "x", "--parent"],
+    ] {
+        let failed = create(args);
+        assert_eq!(failed.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(stderr.contains("--parent"), "{args:?}: {stderr}");
+    }
+    assert_eq!(session_entries(root), [parent.as_str()]);
+
+    let child: serde_json::Value =
+        serde_json::from_slice(&create(&["--parent", &parent]).stdout).unwrap();
+    let child = child["id"].as_str().unwrap();
+    let session: serde_json::Value =
+        serde_json::from_slice(&run(binary, root, &["get", child]).stdout).unwrap();
+    assert_eq!(session["metadata"]["parent"], parent.as_str());
+
+    // Archived sessions are no longer valid parents.
+    assert!(run(binary, root, &["delete", &parent]).status.success());
+    assert!(!create(&["--parent", &parent]).status.success());
+}
+
+#[test]
+fn create_rejects_a_flag_whose_value_is_another_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    orchid::config::init(root).unwrap();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let swallowed = run(binary, root, &["create", "--label", "--agent", "default"]);
+    assert_eq!(swallowed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&swallowed.stderr).contains("--label requires a value"));
+    assert!(session_entries(root).is_empty());
+    // The = form still takes any value.
+    assert!(run(binary, root, &["create", "--label=--x"])
+        .status
+        .success());
 }

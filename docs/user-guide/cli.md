@@ -6,7 +6,7 @@ Every command prints one JSON object on stdout. Errors print
 
 | Command | Does | Prints |
 |---|---|---|
-| `create [--agent A] [--connection C] [--label L] [--working-dir D] [--parent ID]` | New session from agent `A` (default `default`) | `{id, status, agent}` |
+| `create [--agent A] [--connection C] [--label L] [--working-dir D] [--parent ID]` | New session from agent `A` (default `default`); `--parent` must be an existing session | `{id, status, agent}` |
 | `send --id ID [--no-run] [--] MESSAGE` | Stores the message and starts a worker; queues it if a worker is running | `{id, status: "running", pid}`, `{…, status: "queued", event_id}`, or with `--no-run` `{id, status, no_run}` |
 | `await ID… [--timeout S]` | Waits (default 60s) until no session is running | `{sessions: [{id, status, message, reason}]}`; exit 0 all idle, 1 any failed/cancelled/terminated, 2 timeout |
 | `get ID [--last-message]` | Reads a session (never waits or changes it) | the session, or `{id, last_message}` |
@@ -22,6 +22,12 @@ Every command prints one JSON object on stdout. Errors print
 Notes:
 
 - A message starting with `-` must follow `--`.
+- `--parent ID` must name an existing session in the same configuration root
+  (archived ones don't count); otherwise `create` fails and creates nothing.
+  Without it, a session created from another session's tools or hooks records
+  `$ORCHID_SESSION_ID` as its parent, unchecked. `create` also rejects a flag
+  given without a value, or followed by another flag; use `--label=VALUE` for
+  a value starting with `--`.
 - `--working-dir` is resolved to an absolute path that must exist; file tools
   are confined to it and hooks run in it.
 - Statuses: `idle`, `running`, `failed` (the provider kept failing, or setup

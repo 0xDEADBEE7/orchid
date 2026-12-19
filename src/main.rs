@@ -3,7 +3,7 @@ mod cli_args;
 mod cli_control;
 mod cli_send;
 
-use cli_args::{invalid, value};
+use cli_args::{checked_value, invalid, value};
 use orchid::{
     config::{init, Settings},
     model::Session,
@@ -113,25 +113,49 @@ fn root_arg(mut args: Vec<String>) -> (PathBuf, Vec<String>) {
 
 /// Performs the create operation.
 fn create(store: &Store, settings: &Settings, args: &[String]) -> io::Result<String> {
-    let label = value(args, "--label");
-    let working_dir = value(args, "--working-dir")
+    // Sessions created from another session's tools or hooks record it as
+    // their parent, which the notify-parent hook reports back to.
+    let parent = match checked_value(args, "--parent")? {
+        Some(id) => Some(existing_session(store, id)?),
+        // Unchecked: workers run `--config OTHER create`, a root their own id isn't in.
+        None => env::var("ORCHID_SESSION_ID").ok(),
+    };
+    let label = checked_value(args, "--label")?;
+    let working_dir = checked_value(args, "--working-dir")?
         .map(canonical_dir)
         .transpose()?;
-    let name = value(args, "--agent").unwrap_or_else(|| "default".into());
+    let name = checked_value(args, "--agent")?.unwrap_or_else(|| "default".into());
     let mut agent = settings.agent_named(&name)?;
-    if let Some(connection) = value(args, "--connection") {
+    if let Some(connection) = checked_value(args, "--connection")? {
         agent.connection = connection;
     }
     let prompt = settings.prompt_text(&agent.prompt)?;
     let mut session = Session::new(label, working_dir, Some(agent));
     session.metadata.agent_name = Some(name.clone());
-    // Sessions created from another session's tools or hooks record it as
-    // their parent, which the notify-parent hook reports back to.
-    session.metadata.parent =
-        value(args, "--parent").or_else(|| env::var("ORCHID_SESSION_ID").ok());
+    session.metadata.parent = parent;
     let id = session.metadata.id.clone();
     store.create_with_prompt(&session, &prompt)?;
     Ok(serde_json::json!({"id":id,"status":"idle","agent":name}).to_string())
+}
+
+/// Returns `id` if it names an existing (not archived) session in this root,
+/// without creating anything.
+fn existing_session(store: &Store, id: String) -> io::Result<String> {
+    if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', '\0']) {
+        return Err(invalid(&format!("--parent {id:?} is not a session id")));
+    }
+    match store.metadata(&id) {
+        // Case-insensitive file systems and links can resolve other spellings.
+        Ok(metadata) if metadata.id == id => Ok(id),
+        Ok(_) => Err(invalid(&format!("--parent {id}: no such session"))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(invalid(&format!("--parent {id}: no such session")))
+        }
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("--parent {id}: {error}"),
+        )),
+    }
 }
 
 /// Performs the agent operation.
