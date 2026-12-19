@@ -1,12 +1,33 @@
 # Orchestration and workflows
 
-Every agent runs in its own session. Sessions are the sub-agent primitive; there
-are two ways to coordinate them.
+Every agent runs in its own session. The parent can inspect all of its
+direct children and choose which results should trigger a new turn.
+
+## Inspecting children
+
+Create a linked session explicitly with `--parent`, or let `create` pick
+up `ORCHID_SESSION_ID` from a tool or hook. To inspect one child or list
+all running children, use the object keyed by child ID.
+
+```bash
+CHILD=$(orchid create --parent "$PARENT" --working-dir . | jq -r .id)
+orchid get "$PARENT" | jq --arg id "$CHILD" '.metadata.children[$id]'
+orchid get "$PARENT" | jq '.metadata.children[] | select(.status == "running")'
+```
+
+Each entry holds `id`, `status`, `updated_at`, `termination_reason` and
+`version`. Compare versions for the same child to detect another save,
+even when the status is unchanged. The child records the same counter in
+`metadata.parent_version`. Archiving a child removes its entry. See
+[what the parent records](../feat/session-children-and-workspaces/what-the-parent-records.md).
 
 ## Chatting with an orchestrator (background sub-agents)
 
-An orchestrator agent with the `bash` tool starts workers itself and keeps
-talking to you while they run:
+An orchestrator with the `bash` tool can start workers itself and keep
+talking to you while they run. Bash commands inherit the worker's
+permissions. Give each child its own working directory with
+`--working-dir`. Each child's [file tools](../feat/session-children-and-workspaces/where-tools-can-operate.md)
+use that session's workspace.
 
 1. It creates a worker session and sends it a task. `send` returns immediately.
    Inside a session's tools, `$ORCHID_BIN`, `ORCHID_CONFIG` and
@@ -14,11 +35,11 @@ talking to you while they run:
    the new session's `parent` (an explicit `--parent ID` must be an existing
    session).
 2. It ends its turn, so it is idle and you can keep chatting.
-3. When the worker's turn ends, the template's global `on-turn-end` hook
-   (`hooks/notify-parent.sh`) sends the parent a message:
-   `<subagent id="…" status="idle">worker's last message</subagent>`. If the
-   orchestrator is idle this starts a turn so it can react; if it is busy the
-   message is queued.
+3. The template's `default` agent sends a report at turn end through
+   `hooks/notify-parent.sh`. A typical message looks like
+   `<subagent id="…" status="idle">worker's last message</subagent>`.
+   An idle orchestrator starts a turn to react. Choose `--agent sub-agent`
+   for the child to [send the report without starting a turn](hooks.md#reporting-to-a-parent).
 
 Messages sent to a busy session are queued (`send` prints
 `{"status":"queued"}`) and delivered before the worker's next model request, or

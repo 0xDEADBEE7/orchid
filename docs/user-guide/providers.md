@@ -102,8 +102,10 @@ in `orchid auth add`. It is a configuration error, naming the file, if
 `ORCHID_CA_BUNDLE` is relative or points to a missing file, or the bundle in
 use can't be read or holds an invalid certificate. That error stops every
 connection except `echo`, plain `http://` ones included, until the file is
-fixed or removed. The `fs_edit` tool can't write any of the three locations
-(the `bash` tool is not restricted).
+fixed or removed. The `fs_edit` tool can't write any of the three locations.
+Bash commands run with the worker's permissions and can change any bundle
+the worker can write. Protect trusted bundles with operating system
+permissions or omit [Bash access](configuration.md#workspace).
 
 Proxies come from `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (upper or lower
 case); `ALL_PROXY`, when set, takes precedence over the other two. On macOS,

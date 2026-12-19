@@ -31,7 +31,7 @@ impl Store {
             session.metadata.pid = Some(std::process::id());
             session.metadata.termination_reason = None;
         }
-        self.save_unlocked(&session)?;
+        self.commit(&mut session, None, true)?;
         self.clear_queue(id);
         Ok(Some(session))
     }

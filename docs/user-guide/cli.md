@@ -38,12 +38,17 @@ Notes:
   nonnegative number of seconds. Fractions are allowed and zero polls once.
 - `delete` refuses an active session. Wait for it to finish or run
   `orchid stop ID` first.
-- `--parent ID` must name an existing session in the same configuration root
-  (archived ones don't count); otherwise `create` fails and creates nothing.
-  Without it, a session created from another session's tools or hooks records
-  `$ORCHID_SESSION_ID` as its parent, unchecked.
-- `--working-dir` must resolve to an existing directory. File tools
-  are confined to it and hooks run in it.
+- `--parent ID` must name an existing, unarchived session in the same
+  configuration root. Otherwise `create` fails and creates nothing. Without
+  this flag, `create` records `$ORCHID_SESSION_ID` if set. Only a parent in
+  this root receives [child updates](orchestration.md#inspecting-children).
+  Archiving a child removes it from its parent's `metadata.children`.
+- `--working-dir` must resolve to an existing directory. It defaults to
+  the config root. Use `--working-dir .` for the directory you are in.
+  Bash and hooks start there, and file tools resolve relative paths there.
+  Orchid adds it to [`metadata.agent.workspace`](configuration.md#workspace).
+  `set ID --working-dir D` replaces the automatic grant and preserves any
+  directories the agent explicitly included.
 - Statuses: `idle`, `running`, `failed` (the provider kept failing, or setup
   was wrong — see `termination_reason`), `terminated` (token cap exceeded or a
   hook blocked), `cancelled` (stopped). Any finished status accepts another `send`.

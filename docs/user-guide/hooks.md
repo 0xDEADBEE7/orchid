@@ -1,7 +1,9 @@
 # Hooks
 
-Hooks are scripts that run on session events. They are how policy is enforced:
-there is no separate policy configuration.
+Hooks are trusted scripts that run on session events. They can block a
+tool call or add context. Orchid applies [workspace rules](configuration.md#workspace)
+to `fs_read` and `fs_edit`. Hooks and Bash commands run with the worker's
+permissions.
 
 ```json
 {"hooks": {"on-tool-call": [{"script": "hooks/guard.sh", "timeout": 10}]}}
@@ -31,19 +33,43 @@ adds no extra `on-turn-end`. Use `event_id` when tracking events across turns.
 
 ## Input
 
-Each hook gets one JSON object on stdin:
+Each hook gets one JSON object on stdin. This abbreviated example shows
+what a child hook can inspect at the end of a turn.
 
 ```json
-{"version": 1, "event": {"name": "on-tool-call", "event_type": "tool_call", "event_id": "...", "calls": [...]}, "session": {"metadata": {...}, "events": [...]}}
+{
+  "version": 1,
+  "event": {
+    "name": "on-turn-end",
+    "event_type": "message",
+    "role": "assistant",
+    "content": "Checked the build."
+  },
+  "session": {
+    "metadata": {
+      "id": "child-id",
+      "status": "idle",
+      "parent": "parent-id",
+      "parent_version": 7,
+      "children": {},
+      "agent": {"workspace": ["/work/app"]}
+    }
+  }
+}
 ```
 
-`event` is the stored event plus `name` and `event_type`; `session` is what
-`orchid get <id>` prints. Environment: `ORCHID_CONFIG`, `ORCHID_SESSION_ID`,
+`event` includes `name` and `event_type`. The full `session` includes its
+events. For incoming user messages it previews the pending message.
+The envelope's `version` describes the hook format. The child's
+`parent_version` counts updates to its parent's registry.
+
+Hooks receive `ORCHID_CONFIG`, `ORCHID_SESSION_ID`,
 `ORCHID_HOOK_EVENT`, `ORCHID_HOOK_DEPTH`, and `BASH_ENV` when the root has an
-`env.bash`, which a bash hook runs first (see
-[Shell setup](configuration.md#shell-setup)). Hooks run in the session's working
+`env.bash`, which a Bash hook runs first. The global
+[`bash_setup`](configuration.md#global-startup-file) setting only
+affects the Bash tool. Hooks run in the session's working
 directory (the config root if none). Script paths are relative to the config
-root; a bare name not found there is looked up on `PATH`.
+root. A bare name missing there is looked up on `PATH`.
 
 ## Results
 
@@ -72,9 +98,32 @@ While a turn is running, sends are queued and delivered before the next model
 request; a `--no-run` message is delivered as context and never starts another
 turn by itself. Nested hooks stop at depth 8.
 
+## Reporting to a parent
+
+The store updates the parent's `metadata.children` automatically. Use a
+hook when the parent should also receive a message. The
+[resource template](../resources/config/README.md) includes two choices.
+Both scripts require `jq`.
+
+| Child agent | Hook | Effect on an idle parent |
+|---|---|---|
+| `default` | `hooks/notify-parent.sh` on `on-turn-end` | Sends the result and starts a turn. |
+| `sub-agent` | `hooks/notify-parent-no-run.sh` on `on-event` and `on-turn-end` | Sends the result with `--no-run`. The parent's `on-event` hooks can react while it stays idle. |
+
+The second script reports successes at turn end and errors on the
+`failure` or `termination` event. This also covers `stop` and dead-worker
+recovery. Intermediate tool results stay in the child session. A parent
+hook can inspect `.session.metadata.children` in its input.
+
+When upgrading from a template with a global `notify-parent.sh`, remove
+that global entry before enabling the per-agent scripts. Global hooks
+would otherwise still start the parent and could send a duplicate report.
+See [how to notify an idle parent](../feat/session-children-and-workspaces/how-to-notify-an-idle-parent.md).
+
 ## Policy examples
 
-Allow file tools only under `src/`:
+This example filters argument strings beginning with `src/`. Use the
+[workspace](configuration.md#workspace) for checks on resolved paths.
 
 ```bash
 #!/bin/bash
@@ -86,7 +135,8 @@ for path in $paths; do
 done
 ```
 
-Refuse destructive shell commands:
+This example blocks two literal command patterns. A string check cannot
+restrict what a shell or its subprocesses can do in general.
 
 ```bash
 #!/bin/bash

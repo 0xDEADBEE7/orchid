@@ -3,7 +3,10 @@ use crate::agent::Agent;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, io};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io,
+};
 use uuid::Uuid;
 
 pub(crate) const MAX_SUMMARY_BYTES: usize = 2048 * 4;
@@ -21,6 +24,27 @@ pub enum Status {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Child {
+    pub id: String,
+    pub status: Status,
+    pub updated_at: DateTime<Utc>,
+    pub termination_reason: Option<String>,
+    pub version: u64,
+}
+
+impl From<&Metadata> for Child {
+    fn from(child: &Metadata) -> Self {
+        Self {
+            id: child.id.clone(),
+            status: child.status,
+            updated_at: child.updated_at,
+            termination_reason: child.termination_reason.clone(),
+            version: child.parent_version.unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Metadata {
     pub id: String,
     pub label: Option<String>,
@@ -29,11 +53,21 @@ pub struct Metadata {
     /// The session that created this one (e.g. an orchestrator), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Last update pushed to the parent. Also used to rebuild a lost index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version: Option<u64>,
+    /// Direct children still in this configuration root's session store.
+    #[serde(default)]
+    pub children: BTreeMap<String, Child>,
     /// The agent this session was created from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
-    /// The session's own copy of its agent (connection, tools, cap, hooks).
+    /// The session's own copy of its agent, including its effective workspace.
     pub agent: Agent,
+    /// Preserve an explicit grant that happens to match the current directory
+    /// when `set --working-dir` replaces the automatic grant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub working_dir_in_agent_workspace: bool,
     /// Pre-0.2 policy copy, kept untouched so the migration can be reversed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<Value>,
@@ -255,8 +289,11 @@ impl Session {
                 created_at: now,
                 updated_at: now,
                 parent: None,
+                parent_version: None,
+                children: BTreeMap::new(),
                 agent_name: None,
                 agent: agent.unwrap_or_default(),
+                working_dir_in_agent_workspace: false,
                 policy: None,
                 status: Status::Idle,
                 pid: None,

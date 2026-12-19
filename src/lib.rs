@@ -7,6 +7,7 @@ pub mod model;
 pub mod provider;
 pub mod store;
 pub mod tools;
+mod workspace;
 
-pub use model::{Event, EventKind, Metadata, Session, Status, TokenUsage};
+pub use model::{Child, Event, EventKind, Metadata, Session, Status, TokenUsage};
 pub use store::Store;

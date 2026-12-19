@@ -5,7 +5,8 @@ Orchid is a CLI over a directory of sessions. There is no daemon.
 ## Sessions and storage
 
 `sessions/<id>/metadata.json` holds status, worker pid, token usage, the
-session's own copy of its agent and its parent, if any. Ordinary saves append
+session's agent and workspace, its parent if any, and a `children` object
+keyed by direct child ID. Ordinary saves append
 messages, tool calls and results, failures and terminations to the active
 transcript in `events.jsonl`. Writers
 take an exclusive lock on `.flock`. Readers of a full session take a shared
@@ -16,9 +17,25 @@ metadata alone. Deleting a session takes the same exclusive lock and rejects bus
 sessions. Only session creation makes a new session directory. If the first
 save fails, the store cleans up the new files so the caller can retry.
 
+Each child metadata save also updates its local parent's
+[registry](feat/session-children-and-workspaces/how-children-update-the-parent.md).
+The writer holds the child's lock, waits for the parent's lock, and stages
+both metadata files. It publishes the child first and the parent last.
+The child's `parent_version` matches the version of its entry in the parent.
+A parent worker merges the latest registry into its own saves. Updating a
+registry alone leaves the parent transcript and worker status unchanged.
+[Hooks](user-guide/hooks.md#reporting-to-a-parent) can send a separate message
+after the locks are released.
+
 Workers read the agent and prompt under one shared lock. They release it
 before contacting the provider and use the same prompt for requests and
-token estimates throughout the worker's lifetime.
+token estimates throughout the worker's lifetime. The file tools check
+resolved paths against the worker's snapshot of
+[`agent.workspace`](user-guide/configuration.md#workspace).
+Bash commands and hooks run with the worker's permissions from the
+session's working directory. The optional global
+[`bash_setup`](user-guide/configuration.md#global-startup-file) supplies the
+environment for Bash commands. Hooks keep their own startup behavior.
 
 ## Auto-compaction
 
@@ -73,8 +90,9 @@ become a `failure` (or `termination`) event with the reason in
 | `src/main.rs`, `src/cli_*.rs` | command dispatch and help, session commands, `send`, `await`/`stop`, argument helpers |
 | `src/config.rs`, `src/agent.rs`, `src/config/` | settings, agents, connection resolution and discovery in `connection.rs`, `auth` and setup |
 | `src/model.rs` | sessions, events, metadata |
-| `src/store.rs`, `src/store/` | locking, staged writes, transcript rotation and recovery, message queue |
+| `src/store.rs`, `src/store/` | locking, staged writes, child registry, transcript rotation and recovery, message queue |
 | `src/provider/` | turn loop, retries, tool dispatch, worker, history selection in `compact.rs`, token accounting in `usage.rs` |
 | `src/client/` | OpenAI-compatible chat and Codex Responses clients, shared error classification, HTTP/TLS setup (`http.rs`: CA bundle) |
 | `src/hooks.rs` | hook execution and the exit-2 rule |
-| `src/tools.rs` | `bash`, `fs_read`, `fs_edit`, output cap |
+| `src/tools.rs`, `src/tools/bash.rs` | `bash`, shell setup, `fs_read`, `fs_edit`, output cap |
+| `src/workspace.rs`, `src/workspace/` | workspace roots and file opens |

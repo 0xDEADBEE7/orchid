@@ -6,6 +6,9 @@ use orchid::{
 };
 use std::{fs, os::unix::fs::PermissionsExt};
 
+#[path = "hooks/notifications.rs"]
+mod notifications;
+
 fn settings(dir: &std::path::Path) -> Settings {
     init(dir).unwrap();
     Settings::load(dir).unwrap()
@@ -20,6 +23,8 @@ fn script(dir: &std::path::Path, name: &str, body: &str) {
 fn command(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_orchid"))
         .env_remove("ORCHID_HOOK_DEPTH")
+        .env_remove("ORCHID_SESSION_ID")
+        .env_remove("ORCHID_CA_BUNDLE")
         .arg("--config")
         .arg(root)
         .args(args)
@@ -127,7 +132,7 @@ fn executable_resolution_distinguishes_path_like_and_bare_names() {
     );
     assert_eq!(
         executable(&settings, "/bin/ls"),
-        std::path::PathBuf::from("/bin/ls")
+        std::path::Path::new("/bin/ls").canonicalize().unwrap()
     );
     assert_eq!(executable(&settings, "ls"), std::path::PathBuf::from("ls"));
     std::fs::write(dir.path().join("ls"), "not executable").unwrap();

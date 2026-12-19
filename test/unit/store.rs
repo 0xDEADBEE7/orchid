@@ -1,5 +1,8 @@
 use orchid::{model::Session, Store};
 
+#[path = "store/registry.rs"]
+mod registry;
+
 #[test]
 fn worker_save_does_not_restore_an_externally_edited_agent() {
     let dir = tempfile::tempdir().unwrap();

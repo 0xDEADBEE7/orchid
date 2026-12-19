@@ -1,5 +1,5 @@
 //! Provides the store functionality.
-use crate::model::{Event, EventKind, LogRecord, Metadata, Session, Status};
+use crate::model::{Event, EventKind, LogRecord, Session, Status};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -8,6 +8,7 @@ use std::{
 
 mod persist;
 mod queue;
+mod registry;
 mod rotation;
 use persist::append_serialized;
 
@@ -22,6 +23,7 @@ impl Store {
     pub fn new(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
         fs::create_dir_all(root.join("sessions"))?;
+        let root = root.canonicalize()?;
         let global = root.join("logs.jsonl");
         if !global.exists() {
             fs::write(global, "")?;
@@ -36,8 +38,7 @@ impl Store {
 
     /// Publish metadata only once the new session's files are ready.
     pub fn create_with_prompt(&self, session: &Session, prompt: &str) -> io::Result<()> {
-        let dir = self.path(&session.metadata.id);
-        persist::create(&dir, || persist::save(&dir, session, Some(prompt)))
+        self.create_registered(session, prompt, false)
     }
 
     /// Read metadata and events from the same save.
@@ -72,13 +73,6 @@ impl Store {
         Ok(Session { metadata, events })
     }
 
-    /// Reads only a session's `metadata.json`. It is replaced atomically, so no
-    /// lock is needed, and nothing is created.
-    pub fn metadata(&self, id: &str) -> io::Result<Metadata> {
-        serde_json::from_slice(&fs::read(self.path(id).join("metadata.json"))?)
-            .map_err(io::Error::other)
-    }
-
     /// Marks a session whose worker died as failed, answering any open tool
     /// calls. Also returns the index of the first event it added, if any.
     pub fn reconcile(&self, id: &str) -> io::Result<(Session, Option<usize>)> {
@@ -94,7 +88,7 @@ impl Store {
             session.close_pending("worker process disappeared");
             let message = "worker process disappeared".into();
             session.append(Event::new(EventKind::Failure { message }));
-            self.save_unlocked(&session)?;
+            self.commit(&mut session, None, true)?;
             return Ok((session, Some(before)));
         }
         Ok((session, None))
@@ -102,6 +96,11 @@ impl Store {
 
     /// Persists data to storage.
     pub fn save(&self, session: &Session) -> io::Result<()> {
+        self.save_progress(&mut session.clone())
+    }
+
+    /// Refresh registry fields for hooks while retaining the running worker's agent.
+    pub(crate) fn save_progress(&self, session: &mut Session) -> io::Result<()> {
         let _lock = SessionLock::acquire(&self.path(&session.metadata.id))?;
         self.save_unlocked(session)
     }
@@ -112,26 +111,36 @@ impl Store {
         let _lock = SessionLock::acquire(&dir)?;
         let mut session = self.load_unlocked(id)?;
         session.append(event);
-        self.save_unlocked(&session)?;
+        self.commit(&mut session, None, true)?;
         Ok(session)
     }
 
-    /// Performs the save unlocked operation.
-    fn save_unlocked(&self, session: &Session) -> io::Result<()> {
-        let mut session = session.clone();
-        self.preserve_external_fields(&mut session)?;
-        persist::save(&self.path(&session.metadata.id), &session, None)
+    /// Only the worker's registry changes in memory. Keep its agent and
+    /// working directory stable even when other commands change them on disk.
+    fn save_unlocked(&self, session: &mut Session) -> io::Result<()> {
+        let worker = session.metadata.clone();
+        self.preserve_external_fields(session)?;
+        let result = self.commit(session, None, true);
+        let saved = std::mem::replace(&mut session.metadata, worker);
+        result?;
+        session.metadata.children = saved.children;
+        session.metadata.parent_version = saved.parent_version;
+        Ok(())
     }
 
     /// Keeps fields that other commands (`set`, `session`) may have changed on disk
     /// while a long-lived in-memory copy was held, e.g. by a worker.
     fn preserve_external_fields(&self, session: &mut Session) -> io::Result<()> {
         let current = self.metadata(&session.metadata.id)?;
+        session.metadata.parent = current.parent;
+        session.metadata.parent_version = current.parent_version;
+        session.metadata.children = current.children;
         session.metadata.agent = current.agent;
         session.metadata.agent_name = current.agent_name;
         session.metadata.policy = current.policy;
         session.metadata.label = current.label;
         session.metadata.working_dir = current.working_dir;
+        session.metadata.working_dir_in_agent_workspace = current.working_dir_in_agent_workspace;
         Ok(())
     }
 
@@ -166,14 +175,6 @@ impl Store {
         Ok(sessions)
     }
 
-    /// Lists every session's metadata without reading event streams; entries
-    /// without a valid `metadata.json` (e.g. stray directories) are skipped.
-    pub fn list_metadata(&self) -> io::Result<Vec<Metadata>> {
-        Ok(fs::read_dir(self.root.join("sessions"))?
-            .filter_map(|entry| self.metadata(entry.ok()?.file_name().to_str()?).ok())
-            .collect())
-    }
-
     /// Serialize deletion with worker claims and releases. A running worker
     /// must finish or be stopped before its session can move.
     pub fn archive(&self, id: &str) -> io::Result<()> {
@@ -190,19 +191,31 @@ impl Store {
         }
         let archive = self.root.join("archive");
         fs::create_dir_all(&archive)?;
-        fs::rename(dir, archive.join(id))
+        self.archive_registered(&metadata, &dir, &archive.join(id))
     }
 
-    /// Performs the update with prompt operation.
+    /// Install the named agent and its prompt with the current working directory.
+    pub fn replace_agent(
+        &self,
+        id: &str,
+        name: String,
+        mut agent: crate::agent::Agent,
+        prompt: &str,
+    ) -> io::Result<Session> {
+        agent.resolve_workspace(&self.root)?;
+        self.update_with_prompt(id, prompt, |session| {
+            session.metadata.agent = agent;
+            session.metadata.agent_name = Some(name);
+            session.metadata.include_working_dir(&self.root);
+        })
+    }
+
+    /// Update a session and its prompt together under the session lock.
     pub fn update_with_prompt<F>(&self, id: &str, prompt: &str, edit: F) -> io::Result<Session>
     where
         F: FnOnce(&mut Session),
     {
-        let _lock = SessionLock::acquire(&self.path(id))?;
-        let mut session = self.load_unlocked(id)?;
-        edit(&mut session);
-        persist::save(&self.path(id), &session, Some(prompt))?;
-        Ok(session)
+        self.edit(id, Some(prompt), edit)
     }
 
     /// Performs the update operation.
@@ -210,10 +223,32 @@ impl Store {
     where
         F: FnOnce(&mut Session),
     {
+        self.edit(id, None, edit)
+    }
+
+    fn edit(
+        &self,
+        id: &str,
+        prompt: Option<&str>,
+        edit: impl FnOnce(&mut Session),
+    ) -> io::Result<Session> {
         let _lock = SessionLock::acquire(&self.path(id))?;
         let mut session = self.load_unlocked(id)?;
+        let old_dir = session.metadata.working_dir.clone();
+        let parent = session.metadata.parent.clone();
         edit(&mut session);
-        persist::save(&self.path(id), &session, None)?;
+        if session.metadata.id != id || session.metadata.parent != parent {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot change a session's id or parent",
+            ));
+        }
+        if session.metadata.working_dir != old_dir {
+            session
+                .metadata
+                .move_workspace(old_dir.as_deref(), &self.root);
+        }
+        self.commit(&mut session, prompt, true)?;
         Ok(session)
     }
 
@@ -233,13 +268,21 @@ struct SessionLock {
 impl SessionLock {
     /// Blocks until the session lock is held.
     fn acquire(dir: &Path) -> io::Result<Self> {
+        let lock = Self::metadata(dir)?;
+        rotation::recover(dir)?;
+        Ok(lock)
+    }
+
+    /// Child registrations share the lock without accessing the transcript.
+    fn metadata(dir: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join(".flock"))?;
         file.lock()?;
-        rotation::recover(dir)?;
         Ok(Self { _file: file })
     }
 }

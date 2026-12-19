@@ -23,7 +23,7 @@ fn codex_credential() -> Option<Credential> {
 
 fn request(system_prompt: &str, messages: Vec<Message>) -> ClientRequest {
     ClientRequest {
-        model: "gpt-6-astra".into(),
+        model: "gpt-6.3-astra".into(),
         system_prompt: system_prompt.into(),
         messages,
         tools: vec![],
@@ -124,8 +124,8 @@ fn codex_sends_current_headers_and_preserves_gateway_error() {
         r#"{"detail":"model requires a newer version of Codex"}"#,
     );
     let headers = headers.to_ascii_lowercase();
-    assert!(headers.contains("version: 0.153.4\r\n"));
-    assert!(headers.contains("user-agent: codex_cli_rs/0.153.4 (orchid)\r\n"));
+    assert!(headers.contains("version: 0.179.0\r\n"));
+    assert!(headers.contains("user-agent: codex_cli_rs/0.179.0 (orchid)\r\n"));
     let message = error.to_string();
     assert!(message.contains("400"));
     assert!(message.contains("request-test"));

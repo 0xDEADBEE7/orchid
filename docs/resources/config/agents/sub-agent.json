@@ -1,0 +1,11 @@
+{
+  "prompt": "default",
+  "connection": "codex",
+  "workspace": [],
+  "tools": ["bash", "fs_read", "fs_edit"],
+  "max_tokens": 120000,
+  "hooks": {
+    "on-event": [{"script": "hooks/notify-parent-no-run.sh"}],
+    "on-turn-end": [{"script": "hooks/notify-parent-no-run.sh"}]
+  }
+}
