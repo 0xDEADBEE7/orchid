@@ -51,13 +51,15 @@ root; a bare name not found there is looked up on `PATH`.
   - `on-event` for anything else during a turn: the turn stops and the session
     is terminated with the reason.
   - `on-turn-end`: no effect (the turn is over).
-- Any other exit, or a timeout (default 30s; the whole process group is
-  killed): logged in `sessions/<id>/logs.jsonl` and otherwise ignored. A crashing
+- Orchid logs other failures and timeouts (default 30s) in
+  `sessions/<id>/logs.jsonl` and continues. A crashing
   guard therefore allows the action, so make guards map their own errors to
   exit 2 (`trap 'exit 2' ERR` in bash).
 
-Hooks run synchronously. For background work, detach it:
-`long-task >/dev/null 2>&1 &`.
+Each hook runs synchronously in its own process group. If it times out or
+`orchid stop` cancels the worker during the hook, Orchid kills the hook and
+all descendants still in its group. A hook that exits normally can leave
+background work running with `long-task >/dev/null 2>&1 &`.
 
 A hook may call the CLI, e.g. `orchid send --no-run --id "$ORCHID_SESSION_ID" "context"`.
 While a turn is running, sends are queued and delivered before the next model

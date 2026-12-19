@@ -9,9 +9,13 @@ use serde_json::json;
 use std::{
     env, fs,
     io::{self, Read},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
-    sync::mpsc,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -96,6 +100,7 @@ fn run(
     let stdin = fs::File::open(&path);
     let _ = fs::remove_file(&path);
     let working_dir = session.metadata.working_dir.as_deref();
+    let _stop = WorkerStop::defer(session)?;
     let mut child = Command::new(executable(settings, &hook.script))
         .current_dir(working_dir.map_or_else(|| settings.root.clone(), PathBuf::from))
         .envs(settings.child_env())
@@ -105,7 +110,19 @@ fn run(
         .stdin(stdin?)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()?;
+    let stderr = capture_stderr(&mut child);
+    let status = wait(&mut child, Duration::from_secs(hook.timeout.unwrap_or(30)))?;
+    // A backgrounded grandchild may hold stderr open. Don't wait for it to exit.
+    let text = stderr
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_default();
+    Ok((status, text))
+}
+
+/// Drain the pipe concurrently so a verbose hook cannot block on stderr.
+fn capture_stderr(child: &mut Child) -> mpsc::Receiver<String> {
     let stderr = child.stderr.take();
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -116,21 +133,67 @@ fn run(
         }
         let _ = sender.send(text);
     });
-    let deadline = Instant::now() + Duration::from_secs(hook.timeout.unwrap_or(30));
+    receiver
+}
+
+/// Reap the hook, killing its entire group on timeout or worker cancellation.
+fn wait(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            // A backgrounded grandchild may hold stderr open; don't wait for it.
-            let stderr = receiver
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap_or_default();
-            return Ok((status, stderr));
+            return Ok(status);
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
+        if STOP_REQUESTED.load(Ordering::Relaxed) || start.elapsed() >= timeout {
+            // SAFETY: process_group(0) made this unreaped child the group leader.
+            // Its PID cannot be reused until we reap it.
+            if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
+                let _ = child.kill();
+            }
             let _ = child.wait();
             return Err(io::Error::new(io::ErrorKind::TimedOut, "hook timed out"));
         }
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// Hooks run synchronously in a worker. Its normal SIGTERM would leave a hook's
+// separate group running, so defer exit until the wait loop cleans up the group.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+struct WorkerStop(libc::sigaction);
+
+impl WorkerStop {
+    /// Only the owning worker needs to forward `orchid stop` to an active hook.
+    fn defer(session: &Session) -> io::Result<Option<Self>> {
+        if session.metadata.pid != Some(std::process::id()) {
+            return Ok(None);
+        }
+        extern "C" fn request_stop(_: libc::c_int) {
+            STOP_REQUESTED.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: initialize a POSIX signal action with an empty mask and a
+        // handler that only performs an atomic store. Save the old action for Drop.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = request_stop as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            let mut old = std::mem::MaybeUninit::uninit();
+            if libc::sigaction(libc::SIGTERM, &action, old.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(Self(old.assume_init())))
+        }
+    }
+}
+
+impl Drop for WorkerStop {
+    fn drop(&mut self) {
+        // SAFETY: defer saved the previous action for this signal.
+        unsafe { libc::sigaction(libc::SIGTERM, &self.0, std::ptr::null_mut()) };
+        if STOP_REQUESTED.load(Ordering::Relaxed) {
+            std::process::exit(128 + libc::SIGTERM);
+        }
     }
 }
 
