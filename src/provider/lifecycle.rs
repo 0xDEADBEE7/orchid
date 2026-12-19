@@ -38,7 +38,7 @@ where
     F: FnMut(&Session) -> Option<String>,
     I: FnMut(&mut Session) -> io::Result<()>,
 {
-    let save = |s: &Session| Ok(progress(s));
+    let save = |s: &mut Session| Ok(progress(s));
     run_turn(provider, settings, session, save, inbox, None)
 }
 
@@ -51,7 +51,7 @@ pub fn try_run_with_progress(
     provider: &dyn Provider,
     settings: &Settings,
     session: &mut Session,
-    progress: impl FnMut(&Session) -> io::Result<Option<String>>,
+    mut progress: impl FnMut(&Session) -> io::Result<Option<String>>,
     inbox: impl FnMut(&mut Session) -> io::Result<()>,
     mut rotate: impl FnMut(&Session, &[Event]) -> io::Result<()>,
 ) -> io::Result<String> {
@@ -59,7 +59,7 @@ pub fn try_run_with_progress(
         provider,
         settings,
         session,
-        progress,
+        |s| progress(s),
         inbox,
         Some(&mut rotate),
     )
@@ -74,11 +74,11 @@ struct Turn<'a> {
     prompt_hash: String,
 }
 
-fn run_turn(
+pub(super) fn run_turn(
     provider: &dyn Provider,
     settings: &Settings,
     session: &mut Session,
-    mut progress: impl FnMut(&Session) -> io::Result<Option<String>>,
+    mut progress: impl FnMut(&mut Session) -> io::Result<Option<String>>,
     mut inbox: impl FnMut(&mut Session) -> io::Result<()>,
     mut rotate: Option<&mut Rotate<'_>>,
 ) -> io::Result<String> {
@@ -124,7 +124,7 @@ impl Turn<'_> {
     fn enforce_token_limit(
         &self,
         session: &mut Session,
-        progress: &mut impl FnMut(&Session) -> io::Result<Option<String>>,
+        progress: &mut impl FnMut(&mut Session) -> io::Result<Option<String>>,
         inbox: &mut impl FnMut(&mut Session) -> io::Result<()>,
         rotate: Option<&mut Rotate<'_>>,
     ) -> io::Result<()> {
@@ -163,7 +163,7 @@ impl Turn<'_> {
         &self,
         session: &mut Session,
         limit: u64,
-        progress: &mut impl FnMut(&Session) -> io::Result<Option<String>>,
+        progress: &mut impl FnMut(&mut Session) -> io::Result<Option<String>>,
         rotate: &mut Rotate<'_>,
         fields: &mut Value,
     ) -> io::Result<Option<&'static str>> {

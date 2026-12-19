@@ -1,11 +1,10 @@
 //! Provides the tools functionality.
-use crate::config::Settings;
-use serde_json::Value;
-use std::process::Command;
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
+use crate::{
+    config::Settings,
+    workspace::{self, Workspace},
 };
+use serde_json::Value;
+use std::{io, path::Path};
 
 /// Largest tool output, in characters, kept in a session or sent to a model.
 const MAX_OUTPUT: usize = 50_000;
@@ -43,18 +42,26 @@ pub fn clip(value: Value) -> Value {
 
 /// Reads files relative to a base directory.
 pub fn read_from(settings: &Settings, paths: &[String], base: &Path) -> io::Result<Value> {
+    read(settings, paths, &Workspace::new(&settings.agent, base))
+}
+
+pub(crate) fn read(
+    settings: &Settings,
+    paths: &[String],
+    workspace: &Workspace<'_>,
+) -> io::Result<Value> {
     require(settings, "fs_read")?;
     if paths.is_empty() {
         return Err(invalid("fs_read requires a non-empty paths array"));
     }
     let mut result = serde_json::Map::new();
     for input in paths {
-        match safe_path_at(input, base)
-            .and_then(|path| fs::read_to_string(&path).map(|s| (path, s)))
+        match workspace
+            .file(input)
+            .and_then(|path| workspace::read(&path))
         {
-            Ok((path, content)) => {
+            Ok(content) => {
                 result.insert(input.clone(), Value::String(content));
-                let _ = path;
             }
             Err(error) if paths.len() > 1 => {
                 result.insert(
@@ -70,8 +77,22 @@ pub fn read_from(settings: &Settings, paths: &[String], base: &Path) -> io::Resu
 
 /// Applies edits to a file relative to a base directory.
 pub fn edit_from(settings: &Settings, path: &str, edits: &Value, base: &Path) -> io::Result<Value> {
+    edit(
+        settings,
+        path,
+        edits,
+        &Workspace::new(&settings.agent, base),
+    )
+}
+
+pub(crate) fn edit(
+    settings: &Settings,
+    path: &str,
+    edits: &Value,
+    workspace: &Workspace<'_>,
+) -> io::Result<Value> {
     require(settings, "fs_edit")?;
-    let path = safe_path_at(path, base)?;
+    let path = workspace.file(path)?;
     if is_ca_bundle(settings, &path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -84,7 +105,7 @@ pub fn edit_from(settings: &Settings, path: &str, edits: &Value, base: &Path) ->
     if edits.is_empty() {
         return Err(invalid("fs_edit edits must not be empty"));
     }
-    let mut content = match fs::read_to_string(&path) {
+    let mut content = match workspace::read(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
@@ -93,7 +114,7 @@ pub fn edit_from(settings: &Settings, path: &str, edits: &Value, base: &Path) ->
         apply_edit(&mut content, edit)
             .map_err(|error| invalid(&format!("fs_edit edit[{index}] failed: {error}")))?;
     }
-    fs::write(&path, content)?;
+    workspace::write(&path, &content)?;
     Ok(serde_json::json!({"path": path, "edits_applied": edits.len()}))
 }
 
@@ -131,15 +152,32 @@ fn apply_edit(content: &mut String, edit: &Value) -> io::Result<()> {
 
 /// Runs a shell command in a working directory.
 pub fn bash_in(settings: &Settings, command: &str, working_dir: &Path) -> io::Result<Value> {
+    bash(
+        settings,
+        command,
+        &Workspace::new(&settings.agent, working_dir),
+    )
+}
+
+pub(crate) fn bash(
+    settings: &Settings,
+    command: &str,
+    workspace: &Workspace<'_>,
+) -> io::Result<Value> {
     require(settings, "bash")?;
-    let output = Command::new("bash")
+    let output = workspace::command(settings, workspace)?
         .arg("-c")
         .arg(command)
-        .current_dir(working_dir)
-        .envs(settings.child_env())
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    #[cfg(target_os = "macos")]
+    if !output.status.success() && stderr.starts_with("sandbox-exec:") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            stderr.trim().to_owned(),
+        ));
+    }
     Ok(Value::String(format!("{stdout}{stderr}")))
 }
 
@@ -155,37 +193,12 @@ fn require(settings: &Settings, tool: &str) -> io::Result<()> {
     }
 }
 
-/// Resolves a path, which must stay inside the session's working directory.
-/// Narrower rules (e.g. allowed subdirectories) belong in an on-tool-call hook.
-fn safe_path_at(input: &str, base: &Path) -> io::Result<PathBuf> {
-    let path = base.join(input);
-    let base = base.canonicalize()?;
-    let mut candidate = path
-        .parent()
-        .unwrap_or(&path)
-        .canonicalize()?
-        .join(path.file_name().ok_or_else(|| invalid("path is empty"))?);
-    // A symbolic link is checked where it points, so it can't lead outside.
-    if candidate
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_symlink())
-    {
-        candidate = candidate
-            .canonicalize()
-            .map_err(|_| invalid("path is a broken symbolic link"))?;
-    }
-    if candidate.starts_with(&base) {
-        Ok(candidate)
-    } else {
-        Err(invalid("path is outside the working directory"))
-    }
-}
-
 /// Whether `path` is a place orchid loads a CA bundle from (see
 /// [`crate::client::http::ca_bundle_paths`]). The root is the default working
 /// directory, and a planted bundle would let a TLS proxy read provider traffic,
 /// API keys included. Names compare case-insensitively, as macOS does.
 fn is_ca_bundle(settings: &Settings, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
     // The full path if it exists (following links), else its parent's.
     let resolve = |path: &Path| {
         path.canonicalize()
@@ -196,10 +209,19 @@ fn is_ca_bundle(settings: &Settings, path: &Path) -> bool {
             .unwrap_or_else(|_| path.to_owned())
     };
     let path = resolve(path);
+    // A workspace may contain another name for an existing bundle.
+    let linked = path.metadata().ok().filter(|meta| meta.nlink() > 1);
     crate::client::http::ca_bundle_paths(&settings.root)
         .iter()
         .map(|bundle| resolve(bundle))
         .any(|bundle| {
+            if let Some(file) = &linked {
+                if bundle.metadata().is_ok_and(|candidate| {
+                    candidate.dev() == file.dev() && candidate.ino() == file.ino()
+                }) {
+                    return true;
+                }
+            }
             path.parent() == bundle.parent()
                 && path
                     .file_name()

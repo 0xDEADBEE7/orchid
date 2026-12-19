@@ -68,6 +68,7 @@ tail -F ~/.config/orchid/sessions/$ID/events.jsonl | jq .   # follow across comp
 ## Design notes
 
 - [Auto-compaction](feat/auto-compact/README.md)
+- [Child sessions and workspaces](feat/session-children-and-workspaces/README.md)
 
 ## Astra smoke test
 

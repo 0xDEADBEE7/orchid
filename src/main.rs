@@ -77,8 +77,9 @@ const COMMANDS: &[Command] = &[
             "  --agent A        agent to copy into the session (default \"default\")",
             "  --connection C   use connection C instead of the agent's",
             "  --label L        label shown by list",
-            "  --working-dir D  existing directory; file tools are confined to it, hooks run in it",
-            "  --parent ID      existing session to report to (default $ORCHID_SESSION_ID)",
+            "  --working-dir D  start tools and hooks here (default config root)",
+            "                   adds D to the agent's recursive workspace",
+            "  --parent ID      register with this session (default $ORCHID_SESSION_ID)",
             "Prints {id, status, agent}.",
         ],
         run: |a, s, c| cli_session::create(s, c, a),
@@ -109,7 +110,11 @@ const COMMANDS: &[Command] = &[
         name: "get",
         usage: "get ID [--last-message]",
         about: "Reads a session (never waits or changes it)",
-        details: &["Prints the session, or {id, last_message}."],
+        details: &[
+            "metadata.children maps child IDs to their latest status and version.",
+            "metadata.agent.workspace lists allowed tool directories.",
+            "Prints the session, or {id, last_message}.",
+        ],
         run: |a, s, _| cli_session::get(s, a),
     },
     Command {
@@ -123,7 +128,10 @@ const COMMANDS: &[Command] = &[
         name: "set",
         usage: "set ID [--label L] [--working-dir D]",
         about: "Edits a session's label or working directory",
-        details: &["Prints {id, updated}."],
+        details: &[
+            "Changing the working directory replaces its automatic workspace entry.",
+            "Prints {id, updated}.",
+        ],
         run: |a, s, _| cli_session::set(s, a),
     },
     Command {

@@ -1,5 +1,5 @@
 //! Publish session metadata last while the caller holds the session lock.
-use crate::model::{Event, Session};
+use crate::model::{Event, Metadata, Session};
 use std::{
     fs,
     io::{self, Write},
@@ -17,19 +17,29 @@ pub(super) fn create(dir: &Path, save: impl FnOnce() -> io::Result<()>) -> io::R
         save()
     };
     initialize().inspect_err(|_| {
-        for name in ["prompt.md", "events.jsonl", "logs.jsonl", ".flock"] {
+        for name in [
+            "metadata.json",
+            "prompt.md",
+            "events.jsonl",
+            "logs.jsonl",
+            ".flock",
+        ] {
             let _ = fs::remove_file(dir.join(name));
         }
         let _ = fs::remove_dir(dir);
     })
 }
 
-/// Stage both replacements before extending the transcript. If a later step
-/// fails, undo just the new bytes and restore the old prompt.
-pub(super) fn save(dir: &Path, session: &Session, prompt: Option<&str>) -> io::Result<()> {
+/// Publish the prompt, session and parent in that order. Roll back each
+/// replacement and the appended bytes if a later step fails.
+pub(super) fn save(
+    dir: &Path,
+    session: &Session,
+    prompt: Option<&str>,
+    metadata: Staged,
+    parent: Option<Staged>,
+) -> io::Result<()> {
     crate::model::validate_compaction(&session.events)?;
-    let json = serde_json::to_vec_pretty(&session.metadata).map_err(io::Error::other)?;
-    let metadata = Staged::write(dir, "metadata.json", &json)?;
     let prompt = prompt
         .map(|text| Staged::write(dir, "prompt.md", text.as_bytes()))
         .transpose()?;
@@ -44,7 +54,16 @@ pub(super) fn save(dir: &Path, session: &Session, prompt: Option<&str>) -> io::R
         .events
         .get(lines.count()..)
         .ok_or_else(|| io::Error::other("event stream cannot shrink"))?;
-    let publish = || publish(prompt, metadata);
+    let publish = || {
+        let commit = || match parent {
+            Some(parent) => metadata.publish_before(|| parent.publish()),
+            None => metadata.publish(),
+        };
+        match prompt {
+            Some(prompt) => prompt.publish_before(commit),
+            None => commit(),
+        }
+    };
     if new.is_empty() {
         return publish();
     }
@@ -81,7 +100,7 @@ pub(super) fn discard(path: &Path) -> io::Result<()> {
 }
 
 /// A same-directory temporary file. Abandoning a save removes its staged files.
-struct Staged {
+pub(super) struct Staged {
     path: PathBuf,
     temp: PathBuf,
 }
@@ -106,49 +125,58 @@ impl Staged {
         Ok(staged)
     }
 
-    fn publish(&self) -> io::Result<()> {
+    pub(super) fn publish(&self) -> io::Result<()> {
         fs::rename(&self.temp, &self.path)
     }
+
+    /// Keep the original inode until the subsequent rename commits.
+    fn publish_before(self, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let backup = self
+            .path
+            .with_extension(format!("{}.previous", uuid::Uuid::new_v4()));
+        let replacing = self.path.try_exists()?;
+        if replacing {
+            let old = fs::OpenOptions::new().write(true).open(&self.path)?;
+            fs::set_permissions(&self.temp, writable(&old)?.permissions())?;
+            fs::hard_link(&self.path, &backup)?;
+        }
+        if let Err(error) = self.publish() {
+            let _ = fs::remove_file(backup);
+            return Err(error);
+        }
+        if let Err(error) = commit() {
+            // Leave the backup intact if restoring the original also fails.
+            if replacing {
+                fs::rename(&backup, &self.path)?;
+            } else {
+                fs::remove_file(&self.path)?;
+            }
+            return Err(error);
+        }
+        if replacing {
+            let _ = fs::remove_file(backup);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn stage_metadata(dir: &Path, metadata: &Metadata) -> io::Result<Staged> {
+    let json = serde_json::to_vec_pretty(metadata).map_err(io::Error::other)?;
+    Staged::write(dir, "metadata.json", &json)
+}
+
+/// Keep the previous crash marker until the recovered snapshot is on disk.
+pub(super) fn repair_metadata(dir: &Path, metadata: &Metadata) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(metadata).map_err(io::Error::other)?;
+    let repair = Staged::write(dir, "metadata.recovered", &json)?;
+    fs::rename(&repair.temp, dir.join("metadata.json"))?;
+    discard(&dir.join("metadata.json.tmp"))
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.temp);
     }
-}
-
-/// Keep the original prompt inode available for rollback until metadata
-/// commits. Replacing a read-only prompt by rename would bypass its mode.
-fn publish(prompt: Option<Staged>, metadata: Staged) -> io::Result<()> {
-    let Some(prompt) = prompt else {
-        return metadata.publish();
-    };
-    let backup = prompt
-        .path
-        .with_extension(format!("{}.previous", uuid::Uuid::new_v4()));
-    let replacing = prompt.path.try_exists()?;
-    if replacing {
-        let old = fs::OpenOptions::new().write(true).open(&prompt.path)?;
-        fs::set_permissions(&prompt.temp, writable(&old)?.permissions())?;
-        fs::hard_link(&prompt.path, &backup)?;
-    }
-    if let Err(error) = prompt.publish() {
-        let _ = fs::remove_file(backup);
-        return Err(error);
-    }
-    if let Err(error) = metadata.publish() {
-        // Leave the backup intact if restoring the original also fails.
-        if replacing {
-            fs::rename(&backup, &prompt.path)?;
-        } else {
-            fs::remove_file(&prompt.path)?;
-        }
-        return Err(error);
-    }
-    if replacing {
-        let _ = fs::remove_file(backup);
-    }
-    Ok(())
 }
 
 /// Respect files explicitly marked read-only even under a privileged account.
@@ -197,6 +225,26 @@ fn write_events<T: serde::Serialize>(file: &mut fs::File, events: &[T]) -> io::R
 mod tests {
     use super::*;
     use crate::Store;
+
+    #[test]
+    fn failed_parent_publication_restores_all_three_child_files() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path()).unwrap();
+        let mut session = Session::new(None, None, None);
+        store.create_with_prompt(&session, "original").unwrap();
+        let dir = store.path(&session.metadata.id);
+        let bytes = || {
+            ["metadata.json", "prompt.md", "events.jsonl"]
+                .map(|name| fs::read(dir.join(name)).unwrap())
+        };
+        let before = bytes();
+        session.append(Session::message("user", "hello".into()));
+        let metadata = stage_metadata(&dir, &session.metadata).unwrap();
+        let parent = Staged::write(root.path(), "metadata.json", b"parent").unwrap();
+        fs::remove_file(&parent.temp).unwrap();
+        assert!(save(&dir, &session, Some("new"), metadata, Some(parent)).is_err());
+        assert_eq!(bytes(), before);
+    }
 
     #[test]
     fn failed_rotation_rename_removes_the_link_before_a_failure_can_be_saved() {

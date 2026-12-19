@@ -22,6 +22,7 @@ For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
 {
   "prompt": "worker",
   "connection": "codex",
+  "workspace": ["~/.config/scribble/"],
   "tools": ["bash", "fs_read", "fs_edit"],
   "max_tokens": 120000,
   "auto_compact": true,
@@ -31,8 +32,10 @@ For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
 
 - `prompt` (required): name in `prompts/`.
 - `connection`: name in `connections/`, or the built-in `echo`.
-- `tools`: tools the model is offered and allowed to run (`bash`, `fs_read`, `fs_edit`).
-  File tools are confined to the session's working directory.
+- `workspace` lists existing directories to include alongside the session's
+  working directory. Omit it or use `[]` for just the working directory.
+- `tools` lists the tools the model is offered and allowed to run
+  (`bash`, `fs_read`, `fs_edit`).
 - `max_tokens` sets the input-token cap checked before each request. Omit it
   or set it to a negative number to disable the cap. If the system prompt
   matches the one used for the provider's last input count, Orchid adds an
@@ -56,6 +59,37 @@ existing session with `orchid session <id> --agent <name>`. A running worker
 keeps its current agent and prompt, including for queued messages. The next
 worker picks up the change. To raise one session's limit, edit
 `agent.max_tokens` in its `metadata.json`.
+
+### Workspace
+
+Pass `--working-dir .` to work in the current project. Without
+`--working-dir`, the session works in the config root, which may contain
+credentials, hooks and other sessions. Check the resulting paths before
+starting a worker.
+
+```bash
+ID=$(orchid create --agent worker --working-dir . | jq -r .id)
+orchid get "$ID" | jq '.metadata.agent.workspace'
+```
+
+Orchid expands `~` and `~/` using `HOME`. Relative paths in an agent file
+start at the config root. Orchid resolves links, removes duplicate paths
+and includes the working directory once. A missing directory, a file or an
+empty path in the array makes the agent invalid. Run `orchid agent` to see
+the reason.
+
+The resulting absolute paths in `metadata.agent.workspace` grant access to
+each directory and its descendants. File tools resolve relative paths from
+the working directory and check where links point. `set --working-dir`
+replaces the automatically added path. Directories explicitly configured
+by the agent remain in the snapshot. `orchid session "$ID" --agent worker`
+refreshes the configured directories and keeps the current working directory.
+
+The `bash` tool applies filesystem rules to the shell and its subprocesses.
+It needs `sandbox-exec` on macOS or Landlock ABI 3 or later on Linux. If
+Orchid cannot apply the rules, the command fails. See
+[what the tools can access](../feat/session-children-and-workspaces/where-tools-can-operate.md)
+for runtime files, nested workers and platform limits.
 
 ### Auto-compaction
 
@@ -87,7 +121,7 @@ terminates with those messages saved. A later `send` can resume the session.
 
 ## Shell setup
 
-The `bash` tool runs each command in a new `bash -c`, which reads no rc file,
+The `bash` tool runs each command in a new `/bin/bash -c`, which reads no rc file,
 so the agent's commands don't get what your `~/.bashrc` sets up. Put that in
 `env.bash` in the root, and orchid sets `BASH_ENV` to it for tool commands and
 hooks. bash then runs it before each tool command and each bash hook, and at
@@ -107,14 +141,13 @@ export LANG=en_US.UTF-8
 
 - Keep it quiet. Whatever it prints lands in the tool result the model sees.
 - Keep it quick: it runs before every command.
-- Write for the bash that runs it, the first on `PATH`. macOS's own is 3.2,
+- Write for the system Bash. macOS's own is 3.2,
   with no associative arrays or `${x,,}`.
 - Make it safe to run twice. A script the agent runs runs it again, so add to
   `PATH` only what isn't there, as above.
-- To give the agent your terminal's setup, have it source `~/.bashrc`
-  (`[ -f ~/.bashrc ] && . ~/.bashrc`), if that prints nothing and works with no
-  terminal (no `bind`). Otherwise put what the agent needs here, and have
-  `~/.bashrc` source `env.bash`.
+- Orchid allows the shell to read `env.bash` itself. Any extra files it
+  sources and commands added to `PATH` still need to be accessible.
+  Put shared settings in `env.bash` and have `~/.bashrc` source it.
 - The model can see everything it exports, by running `env`, and that can end
   up in the session's events. Only export secrets the agent needs.
 

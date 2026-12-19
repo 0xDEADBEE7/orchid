@@ -23,7 +23,7 @@ pub(super) fn try_execute(
     settings: &Settings,
     session: &mut Session,
     calls: Vec<(String, Value)>,
-    progress: &mut impl FnMut(&Session) -> io::Result<Option<String>>,
+    progress: &mut impl FnMut(&mut Session) -> io::Result<Option<String>>,
 ) -> io::Result<()> {
     for (name, input) in calls {
         let call_id = uuid::Uuid::new_v4().to_string();
@@ -65,23 +65,23 @@ fn invoke(settings: &Settings, session: &Session, name: &str, input: &Value) -> 
         let message = format!("tool arguments must be a JSON object, got: {input}");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     }
+    let workspace =
+        crate::workspace::Workspace::new(&session.metadata.agent, working_dir(settings, session));
     match name {
-        "bash" => crate::tools::bash_in(
+        "bash" => crate::tools::bash(
             settings,
             input.get("cmd").and_then(Value::as_str).unwrap_or_default(),
-            working_dir(settings, session),
+            &workspace,
         ),
-        "fs_read" => {
-            crate::tools::read_from(settings, &paths(input), working_dir(settings, session))
-        }
-        "fs_edit" => crate::tools::edit_from(
+        "fs_read" => crate::tools::read(settings, &paths(input), &workspace),
+        "fs_edit" => crate::tools::edit(
             settings,
             input
                 .get("path")
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
             input.get("edits").unwrap_or(&Value::Null),
-            working_dir(settings, session),
+            &workspace,
         ),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,

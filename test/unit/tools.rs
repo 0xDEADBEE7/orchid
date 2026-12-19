@@ -2,6 +2,9 @@ use orchid::config::{init, Settings};
 use serde_json::Value;
 use std::io;
 
+#[path = "tools/workspace.rs"]
+mod workspace;
+
 fn read(settings: &Settings, paths: &[String]) -> io::Result<Value> {
     orchid::tools::read_from(settings, paths, &settings.root)
 }

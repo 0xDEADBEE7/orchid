@@ -8,8 +8,8 @@ use crate::{
 use serde_json::json;
 use std::{
     env, fs,
-    io::{self, Read},
-    os::unix::process::CommandExt,
+    io::{self, Read, Seek, Write},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -85,6 +85,22 @@ fn outcome(
     blocked
 }
 
+/// Nested CLIs may only have write access to the config root. Unlink the
+/// private file before writing, and never block on a hook that ignores stdin.
+fn hook_input(root: &Path, input: &str) -> io::Result<fs::File> {
+    let path = root.join(format!(".orchid-hook-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    fs::remove_file(path)?;
+    file.write_all(input.as_bytes())?;
+    file.rewind()?;
+    Ok(file)
+}
+
 /// Runs one hook to completion or timeout, returning its status and stderr.
 fn run(
     settings: &Settings,
@@ -94,11 +110,6 @@ fn run(
     session: &Session,
     depth: u32,
 ) -> io::Result<(ExitStatus, String)> {
-    // stdin is an unlinked file, so a hook that never reads it can't block or fail.
-    let path = env::temp_dir().join(format!("orchid-hook-{}", uuid::Uuid::new_v4()));
-    fs::write(&path, input)?;
-    let stdin = fs::File::open(&path);
-    let _ = fs::remove_file(&path);
     let working_dir = session.metadata.working_dir.as_deref();
     let _stop = HookStop::defer(session, depth)?;
     let mut child = Command::new(executable(settings, &hook.script))
@@ -107,7 +118,7 @@ fn run(
         .env("ORCHID_SESSION_ID", &session.metadata.id)
         .env("ORCHID_HOOK_EVENT", name)
         .env("ORCHID_HOOK_DEPTH", (depth + 1).to_string())
-        .stdin(stdin?)
+        .stdin(hook_input(&settings.root, input)?)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .process_group(0)

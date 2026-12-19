@@ -1,5 +1,5 @@
 //! Provides the command functionality.
-use super::{lifecycle::try_run_with_progress, Provider};
+use super::{lifecycle::run_turn, Provider};
 use crate::config::Settings;
 use crate::model::{Event, EventKind, Session, Status};
 use serde_json::json;
@@ -55,12 +55,12 @@ fn run_provider(
     // Only new events fire hooks. Queue delivery and rotation move the cursor.
     loop {
         let fired = std::cell::Cell::new(session.events.len());
-        let reply = match try_run_with_progress(
+        let reply = match run_turn(
             provider,
             settings,
             &mut session,
             |session| {
-                store.save(session)?;
+                store.save_progress(session)?;
                 let blocked = crate::hooks::fire_events(settings, session, fired.get());
                 fired.set(session.events.len());
                 Ok(blocked)
@@ -71,11 +71,11 @@ fn run_provider(
                 fired.set(session.events.len());
                 drained
             },
-            |session, events| {
+            Some(&mut |session, events| {
                 store.rotate(session, events)?;
                 fired.set(events.len());
                 Ok(())
-            },
+            }),
         ) {
             Ok(reply) => reply,
             Err(error) => return finish_failure(store, settings, id, fired.get(), session, error),
@@ -246,7 +246,7 @@ mod tests {
     fn failed_result_save_stops_the_next_tool_in_the_batch() {
         let (dir, _, settings, mut session) = worker();
         let calls = vec![("fs_edit".into(), marker()); 2];
-        let mut save = |s: &Session| match &s.events.last().unwrap().kind {
+        let mut save = |s: &mut Session| match &s.events.last().unwrap().kind {
             EventKind::ToolResult { .. } => Err(io::Error::other("result save failed")),
             _ => Ok(None),
         };

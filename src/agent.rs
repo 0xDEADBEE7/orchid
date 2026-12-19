@@ -1,7 +1,7 @@
 //! Agents: a named prompt, connection, tool allowlist, token cap, and hooks.
 use crate::config::{read_json, HookMap, Settings};
 use serde::{Deserialize, Serialize};
-use std::{fs, io};
+use std::{fs, io, path::PathBuf};
 
 /// An agent definition (`agents/<name>.json`). Sessions keep their own copy, so
 /// editing an agent affects new sessions only.
@@ -13,6 +13,14 @@ pub struct Agent {
     /// Connection name (`connections/<name>.json`, or the built-in `echo`).
     #[serde(default)]
     pub connection: String,
+    /// Configured directories, resolved and combined with the working
+    /// directory when copied into a session. None denotes a legacy snapshot.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "workspace"
+    )]
+    pub workspace: Option<Vec<PathBuf>>,
     /// Tools the model is offered and allowed to run.
     #[serde(default)]
     pub tools: Vec<String>,
@@ -25,6 +33,11 @@ pub struct Agent {
     /// Hooks that run for this agent's sessions, after the global hooks.
     #[serde(default, skip_serializing_if = "HookMap::is_empty")]
     pub hooks: HookMap,
+}
+
+// An explicit null must not turn an invalid workspace into a legacy default.
+fn workspace<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<PathBuf>>, D::Error> {
+    Vec::deserialize(de).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,7 +71,10 @@ impl Settings {
                 .and_then(|x| x.to_str())
                 .ok_or_else(|| io::Error::other("invalid agent filename"))?
                 .to_owned();
-            let agent = self.agent_named(&name);
+            let agent = self.agent_named(&name).and_then(|mut agent| {
+                agent.resolve_workspace(&self.root)?;
+                Ok(agent)
+            });
             let shown = agent.as_ref().cloned().unwrap_or_default();
             summaries.push(AgentSummary {
                 name,

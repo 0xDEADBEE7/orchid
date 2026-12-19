@@ -3,6 +3,8 @@ use std::{fs, process::Command};
 #[path = "cli/compaction.rs"]
 mod compaction;
 mod http;
+#[path = "cli/workspace.rs"]
+mod workspace;
 
 fn run(binary: &str, root: &std::path::Path, args: &[&str]) -> std::process::Output {
     // Keep the developer's CA bundle and any enclosing orchid session out of the test.
