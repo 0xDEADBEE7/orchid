@@ -253,7 +253,7 @@ impl Store {
     }
 
     /// Performs the path operation.
-    pub(crate) fn path(&self, id: &str) -> PathBuf {
+    fn path(&self, id: &str) -> PathBuf {
         self.root.join("sessions").join(id)
     }
 }

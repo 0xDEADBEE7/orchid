@@ -260,20 +260,22 @@ fn bash_gets_session_context_without_host_secrets() {
         .unwrap();
     assert!(output.status.success());
     let cmd = r#"
-        test -d "$TMPDIR" && test -d "$SCRATCH_DIR" || exit 1
+        test -d "$TMPDIR" && test -z "${SCRATCH_DIR+x}" || exit 1
         echo "$SHELL:$ORCHDID_MODEL:$LANG:${HOST_ONLY-unset}:${ORCHID_PARENT_SESSION_ID-unset}"
         echo "$WORKSPACE"
-        echo "$TMPDIR:$SCRATCH_DIR"
+        echo "$TMPDIR"
     "#;
-    let tmp = session.join("tmp");
-    let scratch = session.join("scratch");
+    let tmp = std::path::Path::new("/tmp/orchid").join(&id);
+    let result = bash_result(root, &id, &listener, cmd);
+    assert!(!session.join("tmp").exists());
+    assert!(!session.join("scratch").exists());
     assert_eq!(
-        bash_result(root, &id, &listener, cmd),
+        result,
         format!(
-            "/bin/bash:local:en_US.UTF-8:unset:unset\n{}/work {1} {2}\n{1}:{2}\n",
+            "/bin/bash:local:en_US.UTF-8:unset:unset\n{}/work {}\n{}\n",
             root.display(),
-            tmp.display(),
-            scratch.display()
+            tmp.canonicalize().unwrap().display(),
+            tmp.display()
         )
     );
 }

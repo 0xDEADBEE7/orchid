@@ -7,15 +7,48 @@ use crate::{
 use std::{
     ffi::OsStr,
     io,
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt},
+    },
     path::Path,
     process::{Command, Stdio},
 };
 
+fn private_dir(path: &Path) -> io::Result<()> {
+    if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(path) {
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    let meta = path.symlink_metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unsafe temporary directory: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn private_dir_reuses_only_private_directories() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("session");
+    private_dir(&path).unwrap();
+    private_dir(&path).unwrap();
+    let link = base.path().join("link");
+    symlink(&path, &link).unwrap();
+    assert!(private_dir(&link).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(private_dir(&path).is_err());
+}
+
 pub(crate) fn prepare(
     settings: &mut Settings,
     session: &crate::model::Session,
-    directory: &Path,
     model: &str,
 ) -> io::Result<()> {
     let context = &mut settings.bash_context;
@@ -23,27 +56,22 @@ pub(crate) fn prepare(
     if let Some(parent) = &session.metadata.parent {
         context.push(("ORCHID_PARENT_SESSION_ID", parent.into()));
     }
-    let directory = directory.canonicalize()?;
+    let id = uuid::Uuid::parse_str(&session.metadata.id)
+        .map_err(|_| super::invalid("invalid session ID"))?;
+    let parent = Path::new("/tmp/orchid");
+    private_dir(parent)?;
+    let tmp = parent.join(id.to_string());
+    private_dir(&tmp)?;
+    context.push(("TMPDIR", tmp.as_os_str().to_owned()));
+    // macOS resolves /tmp to /private/tmp for file-tool checks.
+    let root = tmp.canonicalize()?;
     let base = session.metadata.working_dir.as_deref().map(Path::new);
     let roots = settings
         .agent
         .workspace
         .get_or_insert_with(|| vec![base.unwrap_or(&settings.root).to_owned()]);
-    for (key, name) in [("TMPDIR", "tmp"), ("SCRATCH_DIR", "scratch")] {
-        let path = directory.join(name);
-        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if !path.symlink_metadata()?.is_dir() {
-                    return Err(e);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-        context.push((key, path.clone().into_os_string()));
-        if !roots.contains(&path) {
-            roots.push(path);
-        }
+    if !roots.contains(&root) {
+        roots.push(root);
     }
     Ok(())
 }

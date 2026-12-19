@@ -20,8 +20,7 @@ pub fn run_command(
     let provider = match prompt.and_then(|text| {
         let provider = configured_provider(&mut settings, text)?;
         if settings.agent.tools.iter().any(|tool| tool == "bash") {
-            let directory = store.path(&id);
-            crate::tools::bash::prepare(&mut settings, &session, &directory, &provider.model)?;
+            crate::tools::bash::prepare(&mut settings, &session, &provider.model)?;
         }
         Ok(provider)
     }) {

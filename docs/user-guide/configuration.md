@@ -128,11 +128,12 @@ from an allowlist, not the worker's full environment.
   to `en_US.UTF-8`). `SHELL` is `/bin/bash`; Bash sets `PWD`.
 - Session: `ORCHID_BIN`, `ORCHID_CONFIG`, `ORCHID_SESSION_ID`,
   `ORCHID_PARENT_SESSION_ID` for children, and `ORCHDID_MODEL`.
-- `TMPDIR` and `SCRATCH_DIR` point to `tmp/` and `scratch/` inside the
-  session directory. Both survive worker restarts and are writable by
-  session file tools. Treat temporary data as disposable.
-- `WORKSPACE` lists file-tool roots separated by spaces, including those
-  two directories. Paths may contain spaces; don't parse it for access
+- `TMPDIR` points to `/tmp/orchid/<session-id>/`. Each Bash-enabled worker
+  creates or reuses it. Both directories below `/tmp` must be owned by the
+  worker user with mode `0700`. Cleanup depends on the OS; keep durable
+  work elsewhere.
+- `WORKSPACE` lists file-tool roots separated by spaces, including the
+  canonical session temp path. Paths may contain spaces; don't parse it for access
   checks. Bash itself runs with the worker's filesystem permissions.
 
 ### Global startup file
