@@ -20,7 +20,7 @@ flag's value: write `--label=-h` for a label of `-h`.
 | `set ID [--label L] [--working-dir D]` | Edits metadata | `{id, updated}` |
 | `session ID --agent A` | Re-copies an agent (and its prompt) into a session | `{id, agent, updated}` |
 | `stop ID` (alias `kill`) | Ends the worker and its tool commands; marks the session `cancelled` | `{id, status}` |
-| `delete ID` | Moves the session to `archive/` | `{id, archived}` |
+| `delete ID` | Moves an inactive session to `archive/` | `{id, archived}` |
 | `agent` | Lists agents and whether they resolve | `{agents: [{name, prompt, connection, valid, error?}]}` |
 | `auth list\|add\|test\|login …` | Connections and logins, see [Providers](providers.md) | |
 | `help [COMMAND]` | Global help, or one command's | `{ok, help}` |
@@ -28,14 +28,21 @@ flag's value: write `--label=-h` for a label of `-h`.
 
 Notes:
 
-- A message starting with `-` must follow `--`.
+- A message starting with `-` must follow `--`. This also works for control
+  flags such as `orchid send --id ID -- --no-run`, which sends the literal
+  message `--no-run` and starts a worker.
+- Supply each value-taking option on session commands only once, either as
+  `--name VALUE` or `--name=VALUE`. Use the second form for values starting
+  with `--`. An empty label is valid. Supply `--config` at most once.
+- `await` requires at least one session ID. Its timeout is a finite,
+  nonnegative number of seconds. Fractions are allowed and zero polls once.
+- `delete` refuses an active session. Wait for it to finish or run
+  `orchid stop ID` first.
 - `--parent ID` must name an existing session in the same configuration root
   (archived ones don't count); otherwise `create` fails and creates nothing.
   Without it, a session created from another session's tools or hooks records
-  `$ORCHID_SESSION_ID` as its parent, unchecked. `create` also rejects a flag
-  given without a value, or followed by another flag; use `--label=VALUE` for
-  a value starting with `--`.
-- `--working-dir` is resolved to an absolute path that must exist; file tools
+  `$ORCHID_SESSION_ID` as its parent, unchecked.
+- `--working-dir` must resolve to an existing directory. File tools
   are confined to it and hooks run in it.
 - Statuses: `idle`, `running`, `failed` (the provider kept failing, or setup
   was wrong — see `termination_reason`), `terminated` (token cap reached or a

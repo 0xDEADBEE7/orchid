@@ -1,8 +1,8 @@
 //! `await` and `stop`: observing and ending session workers.
-use crate::cli_args::{invalid, positional, value};
+use crate::cli_args::{checked_value, invalid, positional};
 use orchid::{
     config::Settings,
-    model::{Event, EventKind, Status},
+    model::{Event, EventKind, Session, Status},
     store::{process_alive, Store},
 };
 use std::{
@@ -11,59 +11,70 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Performs the await sessions operation.
+/// Validate the timeout and session ids before reconciling any workers.
 pub fn await_sessions(store: &Store, settings: &Settings, args: &[String]) -> io::Result<String> {
-    if args.is_empty() {
+    let deadline = await_deadline(args)?;
+    let ids = positional(args, "--timeout");
+    if ids.is_empty() {
         return Err(invalid("await requires at least one id"));
     }
-    let ids = positional(args);
-    let timeout = value(args, "--timeout")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(60.0);
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
     loop {
-        let sessions: Vec<_> = ids
-            .iter()
-            .map(|id| {
-                // Fire hooks only for events reconcile itself added; a live
-                // worker fires its own.
-                let (session, added) = store.reconcile(id)?;
-                if let Some(from) = added {
-                    let settings = settings.for_session(&session);
-                    let _ = orchid::hooks::fire_events(&settings, &session, from);
-                }
-                Ok(session)
-            })
-            .collect::<io::Result<_>>()?;
-        if sessions
-            .iter()
-            .all(|s| s.metadata.status != Status::Running)
-            || Instant::now() >= deadline
-        {
-            // Exit 0 when every session is idle, 1 if any failed, was cancelled
-            // or terminated, 2 on timeout; the JSON is printed either way.
-            let code = sessions.iter().fold(0, |code, s| match s.metadata.status {
-                Status::Idle => code,
-                Status::Running => 2,
-                _ => code.max(1),
-            });
-            let statuses: Vec<_> = sessions
-                .iter()
-                .map(|s| {
-                    let idle = s.metadata.status == Status::Idle;
-                    serde_json::json!({"id": s.metadata.id, "status": s.metadata.status,
-                        "message": s.last_message().filter(|_| idle), "reason": s.metadata.termination_reason})
-                })
-                .collect();
-            let output = serde_json::json!({"sessions": statuses}).to_string();
-            if code != 0 {
-                println!("{output}");
-                std::process::exit(code);
+        let mut sessions = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let (session, added) = store.reconcile(id)?;
+            // A live worker fires its own hooks.
+            if let Some(from) = added {
+                let settings = settings.for_session(&session);
+                let _ = orchid::hooks::fire_events(&settings, &session, from);
             }
-            return Ok(output);
+            sessions.push(session);
+        }
+        let running = sessions
+            .iter()
+            .any(|s| s.metadata.status == Status::Running);
+        if !running || Instant::now() >= deadline {
+            return Ok(await_output(&sessions));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Both the duration and the resulting instant must fit on this platform.
+fn await_deadline(args: &[String]) -> io::Result<Instant> {
+    let seconds = checked_value(args, "--timeout")?;
+    seconds
+        .as_deref()
+        .unwrap_or("60")
+        .parse::<f64>()
+        .ok()
+        .and_then(|value| Duration::try_from_secs_f64(value).ok())
+        .and_then(|duration| Instant::now().checked_add(duration))
+        .ok_or_else(|| {
+            invalid("--timeout requires a finite, nonnegative number of seconds within range")
+        })
+}
+
+/// Always print JSON. A timeout takes precedence over a failed session.
+fn await_output(sessions: &[Session]) -> String {
+    let code = sessions.iter().fold(0, |code, s| match s.metadata.status {
+        Status::Idle => code,
+        Status::Running => 2,
+        _ => code.max(1),
+    });
+    let statuses: Vec<_> = sessions
+        .iter()
+        .map(|s| {
+            let idle = s.metadata.status == Status::Idle;
+            serde_json::json!({"id": s.metadata.id, "status": s.metadata.status,
+                "message": s.last_message().filter(|_| idle), "reason": s.metadata.termination_reason})
+        })
+        .collect();
+    let output = serde_json::json!({"sessions": statuses}).to_string();
+    if code != 0 {
+        println!("{output}");
+        std::process::exit(code);
+    }
+    output
 }
 
 /// Stops a session's worker, answers open tool calls, and records the cancellation.

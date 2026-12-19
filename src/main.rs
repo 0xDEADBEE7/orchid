@@ -3,7 +3,7 @@ mod cli_args;
 mod cli_control;
 mod cli_send;
 
-use cli_args::{checked_value, invalid, value};
+use cli_args::{checked_value, invalid, options};
 use orchid::{
     config::{init, Settings},
     model::Session,
@@ -31,10 +31,8 @@ fn main() -> ExitCode {
 }
 
 /// Runs the requested operation.
-fn run(args: Vec<String>) -> io::Result<String> {
-    let (root, args) = root_arg(args);
-    // Absolute, so hooks and tools (which run elsewhere) reach the same store.
-    let root = std::path::absolute(root)?;
+fn run(mut args: Vec<String>) -> io::Result<String> {
+    let root = root_arg(&mut args)?;
     if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V") {
         return Ok(format!(
             "orchid {} (codex compatibility {})",
@@ -50,6 +48,8 @@ fn run(args: Vec<String>) -> io::Result<String> {
         return help(topic);
     }
     let command = find_command(name)?;
+    // Absolute, so hooks and tools (which run elsewhere) reach the same store.
+    let root = std::path::absolute(root)?;
     init(&root)?;
     let settings = Settings::load(&root)?;
     let store = Store::new(&root)?;
@@ -144,7 +144,10 @@ const COMMANDS: &[Command] = &[
         name: "delete",
         usage: "delete ID",
         about: "Moves a session to archive/",
-        details: &["Prints {id, archived}."],
+        details: &[
+            "Wait for the session to finish or run 'orchid stop ID' before deleting it.",
+            "Prints {id, archived}.",
+        ],
         run: |a, s, _| delete(s, a),
     },
     Command {
@@ -201,12 +204,12 @@ fn find_command(name: &str) -> io::Result<&'static Command> {
 /// help): `help [COMMAND]`, `-h`/`--help` as the command, or either flag
 /// anywhere before a `--` separator.
 fn help_topic<'a>(name: &'a str, args: &'a [String]) -> Option<Option<&'a str>> {
+    let args = options(args);
     if matches!(name, "help" | "-h" | "--help") {
         let topic = args.iter().find(|arg| !arg.starts_with('-'));
         return Some(topic.map(String::as_str));
     }
     args.iter()
-        .take_while(|arg| *arg != "--")
         .any(|arg| arg == "-h" || arg == "--help")
         .then_some(Some(name))
 }
@@ -230,16 +233,29 @@ fn help(topic: Option<&str>) -> io::Result<String> {
     Ok(serde_json::json!({"ok":true,"help":lines.join("\n")}).to_string())
 }
 
-/// Performs the root arg operation.
-fn root_arg(mut args: Vec<String>) -> (PathBuf, Vec<String>) {
-    let mut root = default_root();
-    if let Some(i) = args.iter().position(|x| x == "--config") {
-        if i + 1 < args.len() {
-            root = PathBuf::from(args.remove(i + 1));
-            args.remove(i);
-        }
-    }
-    (root, args)
+/// Extract the global configuration option. A help flag always remains
+/// available to command dispatch, even immediately after `--config`.
+fn root_arg(args: &mut Vec<String>) -> io::Result<PathBuf> {
+    let flags = options(args);
+    let Some(index) = flags
+        .iter()
+        .position(|a| a == "--config" || a.starts_with("--config="))
+    else {
+        return Ok(default_root());
+    };
+    let root = if flags.iter().any(|a| a == "-h" || a == "--help") {
+        default_root()
+    } else {
+        checked_value(flags, "--config")?
+            .map(PathBuf::from)
+            .unwrap_or_else(default_root)
+    };
+    let separate = flags[index] == "--config"
+        && flags
+            .get(index + 1)
+            .is_some_and(|v| !v.starts_with("--") && v != "-h");
+    args.drain(index..=index + usize::from(separate));
+    Ok(root)
 }
 
 /// Performs the create operation.
@@ -300,7 +316,8 @@ fn session(store: &Store, settings: &Settings, args: &[String]) -> io::Result<St
     let id = args
         .first()
         .ok_or_else(|| invalid("session requires an id"))?;
-    let name = value(&args[1..], "--agent").ok_or_else(|| invalid("session requires --agent"))?;
+    let name =
+        checked_value(&args[1..], "--agent")?.ok_or_else(|| invalid("session requires --agent"))?;
     let agent = settings.agent_named(&name)?;
     let prompt = settings.prompt_text(&agent.prompt)?;
     store.update_with_prompt(id, &prompt, |session| {
@@ -325,7 +342,7 @@ fn list(store: &Store) -> io::Result<String> {
 fn get(store: &Store, args: &[String]) -> io::Result<String> {
     let id = args.first().ok_or_else(|| invalid("get requires an id"))?;
     let session = store.load(id)?;
-    if args.iter().any(|x| x == "--last-message") {
+    if options(args).iter().any(|x| x == "--last-message") {
         return Ok(serde_json::json!({"id":id,"last_message":session.last_message()}).to_string());
     }
     serde_json::to_string(&session).map_err(io::Error::other)
@@ -344,8 +361,8 @@ fn set(store: &Store, args: &[String]) -> io::Result<String> {
     {
         return Err(invalid(&format!("set: unknown flag {flag}")));
     }
-    let label = value(&args[1..], "--label");
-    let dir = value(&args[1..], "--working-dir")
+    let label = checked_value(&args[1..], "--label")?;
+    let dir = checked_value(&args[1..], "--working-dir")?
         .map(canonical_dir)
         .transpose()?;
     store.update(&id, |s| {
@@ -371,7 +388,13 @@ fn delete(store: &Store, args: &[String]) -> io::Result<String> {
 /// Resolves a working directory to an existing absolute path, so tools and hooks
 /// agree on it regardless of where a command was run.
 fn canonical_dir(dir: String) -> io::Result<String> {
-    std::fs::canonicalize(&dir)
-        .map(|path| path.to_string_lossy().into_owned())
-        .map_err(|error| io::Error::new(error.kind(), format!("working directory {dir}: {error}")))
+    let path = std::fs::canonicalize(&dir).map_err(|error| {
+        io::Error::new(error.kind(), format!("working directory {dir}: {error}"))
+    })?;
+    if !path.is_dir() {
+        return Err(invalid(&format!(
+            "working directory {dir} is not a directory"
+        )));
+    }
+    Ok(path.to_string_lossy().into_owned())
 }

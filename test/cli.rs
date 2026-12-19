@@ -111,19 +111,14 @@ fn list_returns_only_session_ids_and_labels() {
 }
 
 #[cfg(unix)]
-#[test]
-fn stop_kills_worker_marks_session_cancelled_and_allows_follow_up() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    orchid::config::init(root).unwrap();
-    let binary = env!("CARGO_BIN_EXE_orchid");
-
+/// Create a session with a controllable worker that never contacts a provider.
+fn running_session(binary: &str, root: &std::path::Path) -> (String, std::process::Child) {
     let created = run(binary, root, &["create"]);
     assert!(created.status.success());
     let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
     let id = created["id"].as_str().unwrap();
 
-    let mut worker = Command::new("sleep").arg("30").spawn().unwrap();
+    let worker = Command::new("sleep").arg("30").spawn().unwrap();
     let metadata_path = root.join("sessions").join(id).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
@@ -135,13 +130,24 @@ fn stop_kills_worker_marks_session_cancelled_and_allows_follow_up() {
     )
     .unwrap();
 
+    (id.to_owned(), worker)
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_kills_worker_marks_session_cancelled_and_allows_follow_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let (id, mut worker) = running_session(binary, root);
+    let id = id.as_str();
+    let waiting = run(binary, root, &["await", id, "--timeout", "0"]);
+    assert_eq!(waiting.status.code(), Some(2), "{waiting:?}");
+    let waiting: serde_json::Value = serde_json::from_slice(&waiting.stdout).unwrap();
+    assert_eq!(waiting["sessions"][0]["status"], "running");
+
     let stopped = run(binary, root, &["kill", id]);
-    assert!(
-        stopped.status.success(),
-        "stderr={} stdout={}",
-        String::from_utf8_lossy(&stopped.stderr),
-        String::from_utf8_lossy(&stopped.stdout)
-    );
+    assert!(stopped.status.success(), "{stopped:?}");
     let stopped: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
     assert_eq!(stopped["status"], "cancelled");
     assert!(worker.try_wait().unwrap().is_some());
@@ -164,13 +170,9 @@ fn stop_kills_worker_marks_session_cancelled_and_allows_follow_up() {
     }));
 
     let follow_up = run(binary, root, &["send", "--no-run", "--id", id, "follow-up"]);
-    assert!(
-        follow_up.status.success(),
-        "stderr={} stdout={}",
-        String::from_utf8_lossy(&follow_up.stderr),
-        String::from_utf8_lossy(&follow_up.stdout)
-    );
+    assert!(follow_up.status.success(), "{follow_up:?}");
 }
+
 #[cfg(unix)]
 fn set_executable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -299,21 +301,9 @@ fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
     let root = dir.path();
     orchid::config::init(root).unwrap();
     let binary = env!("CARGO_BIN_EXE_orchid");
-    let added = run(
-        binary,
-        root,
-        &[
-            "auth",
-            "add",
-            "local",
-            "--base-url",
-            &base,
-            "--model",
-            "m",
-            "--header",
-            "x-team=core",
-        ],
-    );
+    let add = ["auth", "add", "local", "--base-url", &base, "--model", "m"];
+    let with_header = [add.as_slice(), &["--header", "x-team=core"]].concat();
+    let added = run(binary, root, &with_header);
     assert!(
         added.status.success(),
         "{}",
@@ -330,13 +320,9 @@ fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
         serde_json::from_str(&fs::read_to_string(root.join("agents/default.json")).unwrap())
             .unwrap();
     assert_eq!(agent["connection"], "local");
-    assert!(!run(
-        binary,
-        root,
-        &["auth", "add", "local", "--base-url", &base, "--model", "m"]
-    )
-    .status
-    .success());
+    let duplicate = run(binary, root, &add);
+    assert_eq!(duplicate.status.code(), Some(1), "{duplicate:?}");
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("'local' is taken"));
 }
 
 /// Entries of `sessions/`, which only exists once a command has opened the store.
@@ -539,4 +525,154 @@ fn a_broken_ca_bundle_is_reported_by_name_before_any_request() {
     assert_eq!(failed.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(stderr.contains(&*bundle.to_string_lossy()), "{stderr}");
+}
+
+#[test]
+fn send_treats_control_flags_after_the_separator_as_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let command = |args: &[&str]| run(binary, dir.path(), args);
+    for message in [
+        "--no-run",
+        "--await",
+        "--config",
+        "--config=literal",
+        "--id",
+    ] {
+        let created = command(&["create", "--connection", "echo"]);
+        let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+        let id = created["id"].as_str().unwrap();
+        let sent = command(&["send", "--id", id, "--", message]);
+        assert!(sent.status.success(), "{sent:?}");
+        let done = command(&["await", id, "--timeout", "5"]);
+        assert!(done.status.success(), "{done:?}");
+        let done: serde_json::Value = serde_json::from_slice(&done.stdout).unwrap();
+        assert_eq!(done["sessions"][0]["message"], message);
+    }
+}
+
+#[test]
+fn await_requires_an_id_even_when_given_a_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(
+        env!("CARGO_BIN_EXE_orchid"),
+        dir.path(),
+        &["await", "--timeout", "1"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("id"));
+}
+
+#[test]
+fn await_rejects_out_of_range_timeouts_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let created = run(binary, dir.path(), &["create"]);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = created["id"].as_str().unwrap();
+    for value in ["inf", "NaN", "-1", "1e99", "1e19", "invalid", ""] {
+        let output = run(binary, dir.path(), &["await", id, "--timeout", value]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"], "command_failed");
+        assert!(error["message"].as_str().unwrap().contains("--timeout"));
+    }
+    for options in [&["--timeout"][..], &["--timeout", "1", "--timeout=2"]] {
+        let output = run(binary, dir.path(), &[&["await", id], options].concat());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+    }
+    for timeout in ["--timeout=0", "--timeout=0.25"] {
+        assert!(run(binary, dir.path(), &["await", timeout, id])
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn create_validates_every_occurrence_of_a_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["create", "--label", "a", "--label"][..],
+        &["create", "--label=a", "--label", "b"],
+        &["create", "--label=a", "--label=b"],
+    ] {
+        let output = run(env!("CARGO_BIN_EXE_orchid"), dir.path(), args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--label"));
+    }
+    assert!(session_entries(dir.path()).is_empty());
+}
+
+#[test]
+fn invalid_options_do_not_change_session_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let created = run(binary, root, &["create", "--label=original"]);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = created["id"].as_str().unwrap();
+    let before = run(binary, root, &["get", id]).stdout;
+    let file = root.join("config.json");
+    assert!(file.is_file());
+    let file = file.to_str().unwrap();
+    for args in [
+        &["create", "--working-dir", file][..],
+        &["set", id, "--label"],
+        &["set", id, "--label=one", "--label=two"],
+        &["set", id, "--label", "new", "--working-dir"],
+        &["set", id, "--label", "new", "--working-dir", file],
+        &["send", "--id", id, "--id", id, "--no-run", "hi"],
+    ] {
+        let output = run(binary, root, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+    }
+    assert_eq!(session_entries(root), [id]);
+    assert_eq!(run(binary, root, &["get", id]).stdout, before);
+    assert!(run(binary, root, &["set", id, "--label="]).status.success());
+}
+
+#[test]
+fn missing_config_path_cannot_turn_a_help_request_into_create() {
+    let dir = tempfile::tempdir().unwrap();
+    // The usual run helper supplies --config itself, hiding the missing value.
+    let output = Command::new(env!("CARGO_BIN_EXE_orchid"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("ORCHID_CONFIG", dir.path().join("default"))
+        .env_remove("ORCHID_SESSION_ID")
+        .args(["create", "--config", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "{output:?}"
+    );
+    assert!(output.status.success());
+    let message: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(message["help"]
+        .as_str()
+        .unwrap()
+        .starts_with("orchid create"));
+}
+
+#[test]
+fn invalid_config_options_fail_before_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["create", "--config"][..],
+        &["create", "--config", "--label", "name"],
+        &["--config=", "create"],
+        &["--config", "a", "create", "--config=b"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orchid"))
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("ORCHID_CONFIG", dir.path().join("default"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--config"));
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
 }
