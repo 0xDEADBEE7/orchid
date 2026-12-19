@@ -32,7 +32,7 @@ orchid auth add local --base-url http://localhost:1234/v1 --model qwen3   # any 
 ID=$(orchid create | jq -r .id)
 orchid send --id "$ID" -- "Summarise this repository."
 orchid await "$ID" | jq -r '.sessions[0].message'
-tail -f ~/.config/orchid/sessions/$ID/events.jsonl | jq .   # stream events
+tail -F ~/.config/orchid/sessions/$ID/events.jsonl | jq .   # follow across compactions
 ```
 
 ## Guides
@@ -43,6 +43,11 @@ tail -f ~/.config/orchid/sessions/$ID/events.jsonl | jq .   # stream events
 - [Hooks](user-guide/hooks.md): enforcing policy with scripts
 - [Orchestration and workflows](user-guide/orchestration.md): sub-agents, background workers, scripted fan-out
 - [Architecture](architecture.md)
+- [Contributing](../CONTRIBUTING.md)
+
+## Design notes
+
+- [Auto-compaction](feat/auto-compact/README.md)
 
 ## Astra smoke test
 

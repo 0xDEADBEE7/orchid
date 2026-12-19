@@ -5,76 +5,13 @@ use orchid::provider::{ClientProvider, Provider};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
-/// Serves one HTTP response on a local port; the thread returns the request's
-/// headers and body.
-fn serve_once(status: &str, body: &str) -> (String, std::thread::JoinHandle<(String, String)>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    keep_loopback_off_proxies();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-Request-Id: request-test\r\nConnection: close\r\n\r\n{body}", body.len());
-    let server = std::thread::spawn(move || {
-        let mut stream = accept_within(&listener, std::time::Duration::from_secs(10));
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(&stream);
-        let mut headers = String::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if line == "\r\n" {
-                break;
-            }
-            headers.push_str(&line);
-        }
-        let size: usize = headers
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length: ")
-                    .map(str::to_owned)
-            })
-            .unwrap()
-            .parse()
-            .unwrap();
-        let mut body = vec![0; size];
-        reader.read_exact(&mut body).unwrap();
-        stream.write_all(response.as_bytes()).unwrap();
-        (headers, String::from_utf8(body).unwrap())
-    });
-    (format!("http://{address}"), server)
-}
+mod http;
 
-/// Proxy variables apply to 127.0.0.1 too, so a developer's proxy would take
-/// the requests meant for the local test servers.
-fn keep_loopback_off_proxies() {
+fn serve_once(status: &str, body: &str) -> (String, std::thread::JoinHandle<(String, String)>) {
+    // Keep developer proxies off the loopback server.
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| std::env::set_var("NO_PROXY", "127.0.0.1,localhost"));
-}
-
-/// Accepts one connection, failing instead of hanging when none arrives.
-fn accept_within(
-    listener: &std::net::TcpListener,
-    limit: std::time::Duration,
-) -> std::net::TcpStream {
-    listener.set_nonblocking(true).unwrap();
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).unwrap();
-                return stream;
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(error) => panic!("no request reached the test server ({error}); is a proxy set?"),
-        }
-    }
+    http::serve_once(status, body)
 }
 
 fn codex_credential() -> Option<Credential> {
@@ -372,6 +309,38 @@ fn configured_provider_sends_persisted_user_message_once() {
     assert_eq!(requests[0].messages.len(), 1);
     assert_eq!(requests[0].messages[0].role, "user");
     assert_eq!(requests[0].messages[0].content, "only once");
+}
+
+#[test]
+fn codex_summary_uses_the_worker_model_and_only_the_selected_history() {
+    let body = "data: {\"type\":\"response.completed\"}\n\n";
+    let (base_url, server) = serve_once("200 OK", body);
+    let mut config = connection("codex", codex_credential());
+    config.connection.base_url = base_url;
+    let provider = ClientProvider {
+        client: client_for(config).unwrap(),
+        model: "worker".into(),
+        system_prompt: "ordinary prompt".into(),
+        tools: vec!["bash".into()],
+        params: json!({"model":"other", "input":[], "tools":["bash"]})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    provider
+        .summarize(vec![Message {
+            role: "user".into(),
+            content: "only this".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+        }])
+        .unwrap();
+    let sent: Value = serde_json::from_str(&server.join().unwrap().1).unwrap();
+    assert_eq!(sent["model"], "worker");
+    assert!(sent["instructions"].as_str().unwrap().contains("handover"));
+    assert_eq!(sent["tools"], json!([]));
+    assert_eq!(sent["input"].as_array().unwrap().len(), 1);
+    assert_eq!(sent["input"][0]["content"][0]["text"], "only this");
 }
 
 #[test]

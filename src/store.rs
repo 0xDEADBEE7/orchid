@@ -8,6 +8,7 @@ use std::{
 
 mod persist;
 mod queue;
+mod rotation;
 use persist::append_serialized;
 
 #[derive(Debug, Clone)]
@@ -67,6 +68,7 @@ impl Store {
     fn load_unlocked(&self, id: &str) -> io::Result<Session> {
         let metadata = self.metadata(id)?;
         let events = read_jsonl(&self.path(id).join("events.jsonl"))?;
+        crate::model::validate_compaction(&events)?;
         Ok(Session { metadata, events })
     }
 
@@ -237,6 +239,7 @@ impl SessionLock {
             .write(true)
             .open(dir.join(".flock"))?;
         file.lock()?;
+        rotation::recover(dir)?;
         Ok(Self { _file: file })
     }
 }
