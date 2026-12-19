@@ -216,6 +216,7 @@ fn connection(interface: &str, credential: Option<Credential>) -> ResolvedConnec
         credential,
         params: Default::default(),
         headers: Default::default(),
+        ca_bundle: None,
     }
 }
 
@@ -469,4 +470,148 @@ fn malformed_arguments_still_pass_through_as_strings() {
     let codex = tool_calls_via("codex", &[codex_call(json!("{bad"))]);
     assert_eq!(chat[0].input, json!("{bad"));
     assert_eq!(codex[0].input, json!("{bad"));
+}
+
+/// A throwaway self-signed CA (P-256, CN=orchid test CA) made with
+/// `openssl req -x509`; its key was discarded.
+const TEST_CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBiDCCAS+gAwIBAgIURycnzH1NLX3O2Pt4DKvAcMdTiIgwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOb3JjaGlkIHRlc3QgQ0EwIBcNMjYxMTIzMDQyNzM2WhgPMjEy
+NjEwMzAwNDI3MzZaMBkxFzAVBgNVBAMMDm9yY2hpZCB0ZXN0IENBMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAEunEtd89aq+R0tmxxPzOXg2xNaq6hvbv0I8gBhRip
+0D7xGXwIcFwxmlaSAPQD6kNtfrKUl0ZQsv2BiJo36fSHOaNTMFEwHQYDVR0OBBYE
+FJPpXlHCRidxBKFMrXFiMkbogNz5MB8GA1UdIwQYMBaAFJPpXlHCRidxBKFMrXFi
+MkbogNz5MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgOJ7CATmz
+pQMsrcoQ+oXrsNyKu4KK0pEZP4DtTPehJZ0CIEUl4g9I+XBqnm4PxbI83CQApTzx
+9yyGc2gczwW5bg3e
+-----END CERTIFICATE-----
+";
+
+/// A configuration root and a home directory, each with a `ca-bundle.pem`
+/// where `orchid` looks for one, plus a bundle for `ORCHID_CA_BUNDLE`.
+struct Bundles {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+    env: std::path::PathBuf,
+}
+
+impl Bundles {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let home = dir.path().join("home");
+        let env = dir.path().join("corporate.pem");
+        for bundle in [
+            root.join("ca-bundle.pem"),
+            home.join(".config/orchid/ca-bundle.pem"),
+            env.clone(),
+        ] {
+            std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+            std::fs::write(bundle, TEST_CA).unwrap();
+        }
+        Self {
+            _dir: dir,
+            root,
+            home,
+            env,
+        }
+    }
+
+    /// The path of the bundle found, with `env` as `ORCHID_CA_BUNDLE`.
+    fn found(&self, env: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        let env = env.map(std::path::Path::as_os_str);
+        orchid::client::http::find_ca_bundle(env, &self.root, Some(&self.home))
+            .unwrap()
+            .map(|bundle| bundle.path)
+    }
+}
+
+#[test]
+fn ca_bundle_lookup_prefers_env_then_root_then_home() {
+    let bundles = Bundles::new();
+    assert_eq!(bundles.found(Some(&bundles.env)), Some(bundles.env.clone()));
+    // An empty ORCHID_CA_BUNDLE counts as unset.
+    let in_root = bundles.root.join("ca-bundle.pem");
+    let empty = std::path::Path::new("");
+    assert_eq!(bundles.found(Some(empty)), Some(in_root.clone()));
+    assert_eq!(bundles.found(None), Some(in_root.clone()));
+    std::fs::remove_file(&in_root).unwrap();
+    let in_home = bundles.home.join(".config/orchid/ca-bundle.pem");
+    assert_eq!(bundles.found(None), Some(in_home.clone()));
+    std::fs::remove_file(&in_home).unwrap();
+    assert_eq!(bundles.found(None), None);
+    let no_home = orchid::client::http::find_ca_bundle(None, &bundles.root, None).unwrap();
+    assert!(no_home.is_none());
+}
+
+#[test]
+fn ca_bundle_in_the_home_default_root_is_found_once() {
+    let bundles = Bundles::new();
+    let root = bundles.home.join(".config/orchid");
+    let found = orchid::client::http::find_ca_bundle(None, &root, Some(&bundles.home)).unwrap();
+    assert_eq!(found.unwrap().path, root.join("ca-bundle.pem"));
+    std::fs::remove_file(root.join("ca-bundle.pem")).unwrap();
+    let found = orchid::client::http::find_ca_bundle(None, &root, Some(&bundles.home)).unwrap();
+    assert!(found.is_none());
+}
+
+#[test]
+fn ca_bundle_from_env_must_exist() {
+    use orchid::client::ClientErrorKind;
+    let bundles = Bundles::new();
+    let missing = bundles.root.join("missing.pem");
+    let error = orchid::client::http::find_ca_bundle(
+        Some(missing.as_os_str()),
+        &bundles.root,
+        Some(&bundles.home),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ClientErrorKind::Configuration);
+    let message = error.to_string();
+    assert!(message.contains("ORCHID_CA_BUNDLE") && message.contains(&*missing.to_string_lossy()));
+}
+
+#[test]
+fn ca_bundle_without_valid_pem_certificates_is_a_configuration_error() {
+    use orchid::client::{http, ClientErrorKind};
+    let bundles = Bundles::new();
+    let in_root = bundles.root.join("ca-bundle.pem");
+    let not_base64 = "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n";
+    for content in ["not a certificate\n", "", not_base64] {
+        std::fs::write(&in_root, content).unwrap();
+        let error = http::find_ca_bundle(None, &bundles.root, None).unwrap_err();
+        assert_eq!(error.kind, ClientErrorKind::Configuration, "{content}");
+        assert!(error.to_string().contains(&*in_root.to_string_lossy()));
+    }
+    // Well-formed PEM that is not a certificate fails as early, not first when
+    // a client is built (where a Codex token refresh would hide the cause).
+    std::fs::write(
+        &in_root,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let error = http::find_ca_bundle(None, &bundles.root, None).unwrap_err();
+    assert_eq!(error.kind, ClientErrorKind::Configuration);
+    assert!(error.to_string().contains(&*in_root.to_string_lossy()));
+}
+
+#[test]
+fn ca_bundle_from_env_must_be_absolute() {
+    // Tools and hooks inherit the variable but run in other directories.
+    let bundles = Bundles::new();
+    let relative = std::ffi::OsStr::new("ca-bundle.pem");
+    let error = orchid::client::http::find_ca_bundle(Some(relative), &bundles.root, None);
+    let error = error.unwrap_err();
+    assert_eq!(error.kind, orchid::client::ClientErrorKind::Configuration);
+    assert!(error.to_string().contains("must be an absolute path"));
+}
+
+#[test]
+fn valid_ca_bundle_builds_a_client() {
+    let bundles = Bundles::new();
+    let bundle = orchid::client::http::find_ca_bundle(None, &bundles.root, None).unwrap();
+    assert!(bundle.is_some());
+    let builder = reqwest::blocking::Client::builder();
+    assert!(orchid::client::http::client(bundle.as_ref(), builder).is_ok());
 }

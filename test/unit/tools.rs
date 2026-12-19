@@ -106,6 +106,41 @@ fn fs_edit_applies_structured_edits() {
 }
 
 #[test]
+fn fs_edit_refuses_the_configuration_roots_ca_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("config");
+    std::fs::create_dir(&root).unwrap();
+    let settings = with_tools(&root, &["fs_edit"]);
+    let edits = serde_json::json!([{"old_string":"","new_string":"planted"}]);
+    // The root is the default working directory; a session elsewhere may contain it.
+    for (path, base) in [
+        ("ca-bundle.pem", root.as_path()),
+        ("prompts/../ca-bundle.pem", root.as_path()),
+        ("CA-Bundle.PEM", root.as_path()),
+        ("config/ca-bundle.pem", dir.path()),
+    ] {
+        let error = orchid::tools::edit_from(&settings, path, &edits, base).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{path}");
+    }
+    // Nor through a link to where the bundle would be.
+    std::os::unix::fs::symlink(root.join("ca-bundle.pem"), root.join("notes.pem")).unwrap();
+    assert!(edit(&settings, "notes.pem", &edits).is_err());
+    std::fs::remove_file(root.join("notes.pem")).unwrap();
+    assert!(!root.join("ca-bundle.pem").exists());
+    std::fs::write(root.join("ca-bundle.pem"), "user CA").unwrap();
+    std::os::unix::fs::symlink(root.join("ca-bundle.pem"), root.join("notes.pem")).unwrap();
+    let edits_user = serde_json::json!([{"old_string":"user CA","new_string":"planted"}]);
+    assert!(edit(&settings, "notes.pem", &edits_user).is_err());
+    assert!(edit(&settings, "ca-bundle.pem", &edits).is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.join("ca-bundle.pem")).unwrap(),
+        "user CA"
+    );
+    // Only the root's bundle is protected.
+    edit(&settings, "prompts/ca-bundle.pem", &edits).unwrap();
+}
+
+#[test]
 fn fs_edit_reports_ambiguous_batch_edit_index() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("file"), "same same").unwrap();

@@ -118,11 +118,10 @@ fn send_request(
         &connection.connection.base_url,
         super::endpoint::Api::Responses,
     )?;
-    let http = reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(None)
-        .build()
-        .map_err(|e| ClientError::new(ClientErrorKind::Transport, e.to_string()))?;
+        .timeout(None);
+    let http = super::http::client(connection.ca_bundle.as_ref(), builder)?;
     let mut call = http
         .post(url)
         .bearer_auth(token)

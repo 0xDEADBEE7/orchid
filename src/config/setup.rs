@@ -2,11 +2,13 @@
 //! endpoints. Every prompt has a flag, so scripts can run it without a terminal.
 use super::prompt::{flag_value, invalid, read_line, read_secret, Prompter};
 use super::{validate_connection, Connection, Settings};
+use crate::client::http::{ca_bundle, client};
 use serde_json::{json, Map, Value};
 use std::{
     fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
+    path::Path,
     time::Duration,
 };
 
@@ -113,7 +115,7 @@ fn endpoint(settings: &Settings, ui: &Prompter, preset: &Preset, name: &str) -> 
     };
     let base_url = ui.ask("--base-url", hint, preset.base_url)?;
     let key = credential(settings, ui, preset, &base_url, name)?;
-    let model = pick_model(ui, preset, &base_url, key.as_deref())?;
+    let model = pick_model(settings, ui, preset, &base_url, key.as_deref())?;
     let mut headers = headers(ui, preset)?;
     let mut connection = json!({"interface": "openai", "base_url": base_url, "model": model});
     match key {
@@ -191,6 +193,7 @@ fn credential(
 /// Asks for the model, showing the endpoint's models and defaulting to the
 /// provider's suggestion or the first listed model.
 fn pick_model(
+    settings: &Settings,
     ui: &Prompter,
     preset: &Preset,
     base_url: &str,
@@ -199,7 +202,7 @@ fn pick_model(
     if let Some(model) = flag_value(ui.args, "--model") {
         return Ok(model);
     }
-    let models = model_ids(base_url, preset.key == "azure", key);
+    let models = model_ids(&settings.root, base_url, preset.key == "azure", key);
     if ui.interactive && !models.is_empty() {
         let shown = models[..models.len().min(12)].join(", ");
         let more = models.len().saturating_sub(12);
@@ -225,16 +228,19 @@ fn pick_model(
 }
 
 /// Lists the endpoint's model IDs (OpenAI-compatible `GET /models`), if it answers.
-fn model_ids(base_url: &str, azure: bool, key: Option<&str>) -> Vec<String> {
+fn model_ids(root: &Path, base_url: &str, azure: bool, key: Option<&str>) -> Vec<String> {
     let base = base_url.trim_end_matches('/');
     let url = if base.ends_with("/v1") {
         format!("{base}/models")
     } else {
         format!("{base}/v1/models")
     };
-    let mut request = reqwest::blocking::Client::new()
-        .get(url)
-        .timeout(Duration::from_secs(10));
+    // Best effort: a CA bundle problem is reported by the test request instead.
+    let builder = reqwest::blocking::Client::builder();
+    let Ok(http) = ca_bundle(root).and_then(|bundle| client(bundle.as_ref(), builder)) else {
+        return Vec::new();
+    };
+    let mut request = http.get(url).timeout(Duration::from_secs(10));
     if let Some(Ok(key)) = key.map(super::resolve_secret) {
         request = if azure {
             request.header("api-key", key)

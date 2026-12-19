@@ -63,6 +63,12 @@ pub fn read_from(settings: &Settings, paths: &[String], base: &Path) -> io::Resu
 pub fn edit_from(settings: &Settings, path: &str, edits: &Value, base: &Path) -> io::Result<Value> {
     require(settings, "fs_edit")?;
     let path = safe_path_at(path, base)?;
+    if is_ca_bundle(settings, &path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "fs_edit may not write a CA bundle orchid trusts",
+        ));
+    }
     let edits = edits
         .as_array()
         .ok_or_else(|| invalid("fs_edit edits must be an array"))?;
@@ -160,6 +166,33 @@ fn safe_path_at(input: &str, base: &Path) -> io::Result<PathBuf> {
     } else {
         Err(invalid("path is outside the working directory"))
     }
+}
+
+/// Whether `path` is a place orchid loads a CA bundle from (see
+/// [`crate::client::http::ca_bundle_paths`]). The root is the default working
+/// directory, and a planted bundle would let a TLS proxy read provider traffic,
+/// API keys included. Names compare case-insensitively, as macOS does.
+fn is_ca_bundle(settings: &Settings, path: &Path) -> bool {
+    // The full path if it exists (following links), else its parent's.
+    let resolve = |path: &Path| {
+        path.canonicalize()
+            .or_else(|_| match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => parent.canonicalize().map(|dir| dir.join(name)),
+                _ => Err(invalid("path is empty")),
+            })
+            .unwrap_or_else(|_| path.to_owned())
+    };
+    let path = resolve(path);
+    crate::client::http::ca_bundle_paths(&settings.root)
+        .iter()
+        .map(|bundle| resolve(bundle))
+        .any(|bundle| {
+            path.parent() == bundle.parent()
+                && path
+                    .file_name()
+                    .zip(bundle.file_name())
+                    .is_some_and(|(name, bundle)| name.eq_ignore_ascii_case(bundle))
+        })
 }
 
 /// Creates an invalid-input error.

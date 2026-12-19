@@ -25,6 +25,9 @@ def main():
         (root / name).mkdir()
     # Reuse OAuth storage so refreshes persist; never copy or print credentials.
     (root / "auth").symlink_to((args.config / "auth").resolve(), target_is_directory=True)
+    # A corporate CA bundle in the source root must apply here too.
+    if (args.config / "ca-bundle.pem").exists():
+        (root / "ca-bundle.pem").symlink_to((args.config / "ca-bundle.pem").resolve())
     resources = {
         "config.json": {"log_level": "info"},
         "agents/default.json": {"prompt": "default", "connection": args.connection, "max_tokens": 4096},

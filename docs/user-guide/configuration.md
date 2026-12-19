@@ -8,9 +8,13 @@ agents/<name>.json       one file per agent
 prompts/<name>.md        system prompts (.txt also accepted)
 connections/<name>.json  LLM endpoints
 auth/tokens/<name>.json  Codex OAuth tokens (written by `orchid auth login <name>`)
+ca-bundle.pem            optional extra CA certificates for HTTPS
 env.bash                 optional shell setup for tool commands and bash hooks
 sessions/<id>/           runtime state, one directory per session
 ```
+
+For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
+[Corporate networks](providers.md#corporate-networks-ca-bundles-and-proxies).
 
 ## Agents
 

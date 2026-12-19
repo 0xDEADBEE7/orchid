@@ -40,6 +40,6 @@ become a `failure` (or `termination`) event with the reason in
 | `src/model.rs` | sessions, events, metadata |
 | `src/store.rs`, `src/store/queue.rs` | locked persistence and the message queue |
 | `src/provider/` | the turn loop, retries, tool dispatch, the worker |
-| `src/client/` | OpenAI-compatible chat and Codex Responses clients, shared error classification |
+| `src/client/` | OpenAI-compatible chat and Codex Responses clients, shared error classification, HTTP/TLS setup (`http.rs`: CA bundle) |
 | `src/hooks.rs` | hook execution and the exit-2 rule |
 | `src/tools.rs` | `bash`, `fs_read`, `fs_edit`, output cap |

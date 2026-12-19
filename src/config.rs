@@ -1,5 +1,5 @@
 //! Provides the config functionality.
-use crate::{agent::Agent, model::Session};
+use crate::{agent::Agent, client::http::CaBundle, model::Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -147,6 +147,8 @@ pub struct ResolvedConnection {
     pub credential: Option<Credential>,
     pub params: HashMap<String, Value>,
     pub headers: HashMap<String, String>,
+    /// Certificates trusted in addition to the built-in roots.
+    pub ca_bundle: Option<CaBundle>,
 }
 
 impl Settings {
@@ -163,27 +165,36 @@ impl Settings {
                 credential: None,
                 params: HashMap::new(),
                 headers: HashMap::new(),
+                ca_bundle: None,
             });
         }
         let connection = self.connection(name)?;
         validate_connection(&connection)?;
-        let credential = self.resolve_credential(&connection)?;
+        // Before the credential: a Codex token refresh uses it too.
+        let ca_bundle = crate::client::http::ca_bundle(&self.root)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let credential = self.resolve_credential(&connection, ca_bundle.as_ref())?;
         let headers = resolve_headers(&connection.headers)?;
         Ok(ResolvedConnection {
             params: connection.params.clone(),
             connection,
             credential,
             headers,
+            ca_bundle,
         })
     }
 
     /// Performs the resolve credential operation.
-    fn resolve_credential(&self, connection: &Connection) -> io::Result<Option<Credential>> {
+    fn resolve_credential(
+        &self,
+        connection: &Connection,
+        ca_bundle: Option<&CaBundle>,
+    ) -> io::Result<Option<Credential>> {
         if connection.interface == "local" {
             return Ok(None);
         }
         if let Some(auth) = connection.auth.as_deref() {
-            return self.resolve_auth(auth);
+            return self.resolve_auth(auth, ca_bundle);
         }
         connection
             .api_key
@@ -194,7 +205,11 @@ impl Settings {
     }
 
     /// Performs the resolve auth operation.
-    fn resolve_auth(&self, name: &str) -> io::Result<Option<Credential>> {
+    fn resolve_auth(
+        &self,
+        name: &str,
+        ca_bundle: Option<&CaBundle>,
+    ) -> io::Result<Option<Credential>> {
         let profile = self.root.join("auth").join(format!("{name}.json"));
         if profile.exists() {
             let value: Value = read_json(&profile)?;
@@ -205,12 +220,12 @@ impl Settings {
                 )));
             }
         }
-        Ok(Some(self.codex_credential(name)?))
+        Ok(Some(self.codex_credential(name, ca_bundle)?))
     }
 
     /// Performs the codex credential operation.
-    fn codex_credential(&self, name: &str) -> io::Result<Credential> {
-        let tokens = crate::client::openai_codex::auth::access_token(&self.root, name)
+    fn codex_credential(&self, name: &str, ca_bundle: Option<&CaBundle>) -> io::Result<Credential> {
+        let tokens = crate::client::openai_codex::auth::access_token(&self.root, name, ca_bundle)
             .map_err(|_| safe_config_error("Codex credential unavailable"))?;
         let access_token = tokens.access_token;
         let account_id = tokens.account_id;

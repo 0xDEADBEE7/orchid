@@ -1,5 +1,6 @@
 //! Provides the auth functionality.
 use super::{ClientError, ClientErrorKind};
+use crate::client::http::{self, CaBundle};
 use crate::config::Credential;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -69,7 +70,11 @@ pub fn save(root: &Path, name: &str, tokens: &CodexTokens) -> Result<(), String>
 }
 
 /// Returns a valid access token, refreshing it at most once across concurrent workers.
-pub fn access_token(root: &Path, name: &str) -> Result<CodexTokens, String> {
+pub fn access_token(
+    root: &Path,
+    name: &str,
+    ca_bundle: Option<&CaBundle>,
+) -> Result<CodexTokens, String> {
     load(root, name)?;
     // A refresh token is single-use, so refreshes are serialised with an flock that the
     // kernel releases when the process exits. Tokens are re-read once the lock is held.
@@ -82,7 +87,8 @@ pub fn access_token(root: &Path, name: &str) -> Result<CodexTokens, String> {
     }
     let client_id =
         std::env::var("ORCHID_CODEX_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.into());
-    let response = reqwest::blocking::Client::new()
+    let response = http::client(ca_bundle, reqwest::blocking::Client::builder())
+        .map_err(|e| e.to_string())?
         .post(TOKEN_URL)
         .form(&[
             ("grant_type", "refresh_token"),
@@ -115,9 +121,13 @@ pub fn access_token(root: &Path, name: &str) -> Result<CodexTokens, String> {
 
 /// Starts the authentication flow.
 pub fn login(root: &Path, name: &str) -> Result<serde_json::Value, String> {
+    // Built first, so a broken CA bundle fails before the browser opens.
+    let http = http::ca_bundle(root)
+        .and_then(|bundle| http::client(bundle.as_ref(), reqwest::blocking::Client::builder()))
+        .map_err(|e| e.to_string())?;
     let flow = OAuthFlow::start()?;
     let (mut stream, code) = flow.wait_for_callback()?;
-    let value = flow.exchange(&code)?;
+    let value = flow.exchange(&http, &code)?;
     save_tokens(root, name, &value)?;
     let _ = stream
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\nOrchid login successful.\n");
@@ -186,8 +196,12 @@ impl OAuthFlow {
         ))
     }
     /// Performs the exchange operation.
-    fn exchange(&self, code: &str) -> Result<serde_json::Value, String> {
-        let response = reqwest::blocking::Client::new()
+    fn exchange(
+        &self,
+        http: &reqwest::blocking::Client,
+        code: &str,
+    ) -> Result<serde_json::Value, String> {
+        let response = http
             .post(TOKEN_URL)
             .form(&[
                 ("grant_type", "authorization_code"),

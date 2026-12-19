@@ -1,8 +1,13 @@
 use std::{fs, process::Command};
 
 fn run(binary: &str, root: &std::path::Path, args: &[&str]) -> std::process::Output {
+    // Keep the developer's CA bundle and any enclosing orchid session out of the test.
+    // Proxy variables would also take requests meant for local test servers.
     Command::new(binary)
+        .env_remove("ORCHID_CA_BUNDLE")
         .env_remove("ORCHID_SESSION_ID")
+        .env("HOME", root)
+        .env("NO_PROXY", "127.0.0.1,localhost")
         .arg("--config")
         .arg(root)
         .args(args)
@@ -483,4 +488,28 @@ fn create_rejects_a_flag_whose_value_is_another_flag() {
     assert!(run(binary, root, &["create", "--label=--x"])
         .status
         .success());
+}
+
+#[test]
+fn a_broken_ca_bundle_is_reported_by_name_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    orchid::config::init(root).unwrap();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    fs::write(
+        root.join("connections/plain.json"),
+        r#"{"interface":"openai","base_url":"http://127.0.0.1:9","model":"m"}"#,
+    )
+    .unwrap();
+    // PEM that decodes but is not a certificate.
+    let bundle = root.join("ca-bundle.pem");
+    fs::write(
+        &bundle,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let failed = run(binary, root, &["auth", "test", "plain"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains(&*bundle.to_string_lossy()), "{stderr}");
 }

@@ -21,11 +21,10 @@ impl OpenAiChatClient {
 impl Client for OpenAiChatClient {
     /// Streams events for a request.
     fn stream(&self, request: ClientRequest) -> Result<Vec<ClientEvent>, ClientError> {
-        let mut call = reqwest::blocking::Client::builder()
+        let builder = reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(None)
-            .build()
-            .map_err(|error| ClientError::new(ClientErrorKind::Transport, error.to_string()))?
+            .timeout(None);
+        let mut call = super::http::client(self.connection.ca_bundle.as_ref(), builder)?
             .post(endpoint(&self.connection.connection.base_url)?)
             .header("Accept", "text/event-stream")
             .json(&request_body(request));

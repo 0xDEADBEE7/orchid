@@ -3,6 +3,7 @@ pub mod base;
 mod echo;
 mod endpoint;
 pub mod factory;
+pub mod http;
 pub mod openai_chat;
 pub mod openai_codex;
 
