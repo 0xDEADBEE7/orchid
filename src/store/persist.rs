@@ -1,0 +1,140 @@
+//! Publish session metadata last while the caller holds the session lock.
+use crate::model::Session;
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+/// Stage both replacements before extending the transcript. If a later step
+/// fails, undo just the new bytes and restore the old prompt.
+pub(super) fn save(dir: &Path, session: &Session, prompt: Option<&str>) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(&session.metadata).map_err(io::Error::other)?;
+    let metadata = Staged::write(dir, "metadata.json", &json)?;
+    let prompt = prompt
+        .map(|text| Staged::write(dir, "prompt.md", text.as_bytes()))
+        .transpose()?;
+    let path = dir.join("events.jsonl");
+    let stored = fs::read_to_string(&path)?;
+    let count = stored
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    let new = session
+        .events
+        .get(count..)
+        .ok_or_else(|| io::Error::other("event stream cannot shrink"))?;
+    let publish = || publish(prompt, metadata);
+    if new.is_empty() {
+        return publish();
+    }
+    append(&path, new, publish)
+}
+
+/// A same-directory temporary file. Abandoning a save removes its staged files.
+struct Staged {
+    path: PathBuf,
+    temp: PathBuf,
+}
+
+impl Staged {
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
+        let temp = dir.join(format!("{name}.tmp"));
+        // Only this session's writer holds the lock. Unlink a stale temporary
+        // file before writing so an old link cannot redirect the write.
+        match fs::remove_file(&temp) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut output = fs::File::create_new(&temp)?;
+        let staged = Self {
+            path: dir.join(name),
+            temp,
+        };
+        output.write_all(bytes)?;
+        Ok(staged)
+    }
+
+    fn publish(&self) -> io::Result<()> {
+        fs::rename(&self.temp, &self.path)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
+/// Keep the original prompt inode available for rollback until metadata
+/// commits. Replacing a read-only prompt by rename would bypass its mode.
+fn publish(prompt: Option<Staged>, metadata: Staged) -> io::Result<()> {
+    let Some(prompt) = prompt else {
+        return metadata.publish();
+    };
+    let backup = prompt
+        .path
+        .with_extension(format!("{}.previous", uuid::Uuid::new_v4()));
+    let replacing = prompt.path.try_exists()?;
+    if replacing {
+        let old = fs::OpenOptions::new().write(true).open(&prompt.path)?;
+        fs::set_permissions(&prompt.temp, writable(&old)?.permissions())?;
+        fs::hard_link(&prompt.path, &backup)?;
+    }
+    if let Err(error) = prompt.publish() {
+        let _ = fs::remove_file(backup);
+        return Err(error);
+    }
+    if let Err(error) = metadata.publish() {
+        // Leave the backup intact if restoring the original also fails.
+        if replacing {
+            fs::rename(&backup, &prompt.path)?;
+        } else {
+            fs::remove_file(&prompt.path)?;
+        }
+        return Err(error);
+    }
+    if replacing {
+        let _ = fs::remove_file(backup);
+    }
+    Ok(())
+}
+
+/// Respect files explicitly marked read-only even under a privileged account.
+fn writable(file: &fs::File) -> io::Result<fs::Metadata> {
+    let metadata = file.metadata()?;
+    if metadata.permissions().readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only session file",
+        ));
+    }
+    Ok(metadata)
+}
+
+/// Queue writes use the same rollback on short writes as the transcript.
+pub(super) fn append_serialized<T: serde::Serialize>(path: &Path, events: &[T]) -> io::Result<()> {
+    append(path, events, || Ok(()))
+}
+
+fn append<T: serde::Serialize>(
+    path: &Path,
+    events: &[T],
+    publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let original = writable(&file)?.len();
+    let result = events.iter().try_for_each(|event| {
+        let mut line = serde_json::to_vec(event).map_err(io::Error::other)?;
+        line.push(b'\n');
+        file.write_all(&line)
+    });
+    if let Err(error) = result.and_then(|_| publish()) {
+        file.set_len(original)?;
+        return Err(error);
+    }
+    Ok(())
+}

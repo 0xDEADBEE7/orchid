@@ -19,7 +19,7 @@ impl Store {
     /// process, in the same locked step, so only one worker can start.
     pub fn deliver(&self, id: &str, event: Event, run: bool) -> io::Result<Option<Session>> {
         let _lock = SessionLock::acquire(&self.path(id))?;
-        let mut session = self.load(id)?;
+        let mut session = self.load_unlocked(id)?;
         if session.metadata.pid.is_some_and(process_alive) {
             append_serialized(&self.queue(id), &[Queued { run, event }])?;
             return Ok(None);

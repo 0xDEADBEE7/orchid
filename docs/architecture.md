@@ -8,8 +8,12 @@ Orchid is a CLI over a directory of sessions. There is no daemon.
 session's own copy of its agent (`agent`: connection, tools, max_tokens, hooks)
 and its parent, if any. `events.jsonl` is the append-only transcript: user and
 assistant messages, tool calls and results, failures and terminations. Writers
-take an `flock` on `.flock`; metadata is written via a temporary file and
-rename. Existing transcript lines are never rewritten.
+take an exclusive lock on `.flock`. Readers of a full session take a shared
+lock. Writers stage the new prompt and metadata, append events, then publish
+metadata last. If a write fails, the store restores the previous prompt and
+truncates only the new bytes from the transcript. Session lists can still read
+metadata alone. Archiving takes the same exclusive lock and rejects busy
+sessions. Only session creation makes a new session directory.
 
 ## A turn
 
