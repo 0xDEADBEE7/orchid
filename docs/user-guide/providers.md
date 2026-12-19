@@ -67,3 +67,9 @@ orchid auth add work --base-url https://gateway.example.com/v1 --model claude-so
 
 Request parameters (e.g. `"temperature"`, `"reasoning_effort"`) go in the
 connection's `"params"` and are merged into every request body.
+
+Tool-call arguments may arrive as a JSON string (the standard), as an object,
+or JSON-encoded twice, as some gateways send them. Each becomes the same object
+in the session and in hooks, and is sent back to the provider in the standard
+form. Other arguments that arrive as a string but don't decode to a JSON
+object reach the model as a tool error it can correct.

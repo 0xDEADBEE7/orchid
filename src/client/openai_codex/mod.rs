@@ -238,13 +238,14 @@ fn tool_call(value: &serde_json::Value) -> Option<ToolCall> {
     }
     let (name, arguments, call_id) = (
         value["item"]["name"].as_str()?,
-        value["item"]["arguments"].as_str()?,
+        // Normally a JSON string; some gateways send the object itself.
+        Some(&value["item"]["arguments"]).filter(|args| args.is_string() || args.is_object())?,
         value["item"]["call_id"].as_str()?,
     );
     Some(ToolCall {
         call_id: call_id.into(),
         name: name.into(),
-        input: serde_json::from_str(arguments).unwrap_or_else(|_| arguments.into()),
+        input: super::base::tool_arguments(arguments.clone()),
     })
 }
 

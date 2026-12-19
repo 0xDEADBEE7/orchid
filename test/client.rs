@@ -1,17 +1,20 @@
-use orchid::client::{client_for, Client, ClientError, ClientEvent, ClientRequest};
+use orchid::client::{client_for, Client, ClientError, ClientEvent, ClientRequest, Message};
 use orchid::config::{Connection, Credential, ResolvedConnection};
 use orchid::model::Session;
 use orchid::provider::{ClientProvider, Provider};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
-fn codex_http_response(status: &str, body: &str) -> (ClientError, String) {
+/// Serves one HTTP response on a local port; the thread returns the request's
+/// headers and body.
+fn serve_once(status: &str, body: &str) -> (String, std::thread::JoinHandle<(String, String)>) {
     use std::io::{BufRead, BufReader, Read, Write};
+    keep_loopback_off_proxies();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-Request-Id: request-test\r\nConnection: close\r\n\r\n{body}", body.len());
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_within(&listener, std::time::Duration::from_secs(10));
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
@@ -35,29 +38,146 @@ fn codex_http_response(status: &str, body: &str) -> (ClientError, String) {
             .unwrap()
             .parse()
             .unwrap();
-        reader.read_exact(&mut vec![0; size]).unwrap();
+        let mut body = vec![0; size];
+        reader.read_exact(&mut body).unwrap();
         stream.write_all(response.as_bytes()).unwrap();
-        headers
+        (headers, String::from_utf8(body).unwrap())
     });
-    let mut config = connection(
-        "codex",
-        Some(Credential::Codex {
-            access_token: "test-token".into(),
-            account_id: "test-account".into(),
-        }),
-    );
-    config.connection.base_url = format!("http://{address}");
+    (format!("http://{address}"), server)
+}
+
+/// Proxy variables apply to 127.0.0.1 too, so a developer's proxy would take
+/// the requests meant for the local test servers.
+fn keep_loopback_off_proxies() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("NO_PROXY", "127.0.0.1,localhost"));
+}
+
+/// Accepts one connection, failing instead of hanging when none arrives.
+fn accept_within(
+    listener: &std::net::TcpListener,
+    limit: std::time::Duration,
+) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("no request reached the test server ({error}); is a proxy set?"),
+        }
+    }
+}
+
+fn codex_credential() -> Option<Credential> {
+    Some(Credential::Codex {
+        access_token: "test-token".into(),
+        account_id: "test-account".into(),
+    })
+}
+
+fn request(system_prompt: &str, messages: Vec<Message>) -> ClientRequest {
+    ClientRequest {
+        model: "gpt-6-astra".into(),
+        system_prompt: system_prompt.into(),
+        messages,
+        tools: vec![],
+        params: Default::default(),
+    }
+}
+
+fn codex_http_response(status: &str, body: &str) -> (ClientError, String) {
+    let (base_url, server) = serve_once(status, body);
+    let mut config = connection("codex", codex_credential());
+    config.connection.base_url = base_url;
     let error = client_for(config)
         .unwrap()
-        .stream(ClientRequest {
-            model: "gpt-6-astra".into(),
-            system_prompt: "smoke test".into(),
-            messages: vec![],
-            tools: vec![],
-            params: Default::default(),
-        })
+        .stream(request("smoke test", vec![]))
         .unwrap_err();
-    (error, server.join().unwrap())
+    (error, server.join().unwrap().0)
+}
+
+/// Streams a request through the real client for `interface` against a server
+/// replying with `body`; returns the result and the JSON request body sent.
+fn stream_via(
+    interface: &str,
+    body: &str,
+    request: ClientRequest,
+) -> (Result<Vec<ClientEvent>, ClientError>, Value) {
+    let (base_url, server) = serve_once("200 OK", body);
+    let mut config = connection(
+        interface,
+        codex_credential().filter(|_| interface == "codex"),
+    );
+    config.connection.base_url = base_url;
+    let result = client_for(config).unwrap().stream(request);
+    let (_, sent) = server.join().unwrap();
+    (result, serde_json::from_str(&sent).unwrap())
+}
+
+/// Streams one reply through the real client and returns its tool calls.
+fn tool_calls_via(interface: &str, events: &[Value]) -> Vec<orchid::model::ToolCall> {
+    let mut body: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    body.push_str(match interface {
+        "codex" => "data: {\"type\":\"response.completed\"}\n\n",
+        _ => "data: [DONE]\n\n",
+    });
+    let (result, _) = stream_via(interface, &body, request("", vec![]));
+    let calls = result.unwrap().into_iter().filter_map(|event| match event {
+        ClientEvent::ToolCall(call) => Some(call),
+        _ => None,
+    });
+    calls.collect()
+}
+
+/// The request body sent when replaying an earlier tool call.
+fn replayed_via(interface: &str, call: orchid::model::ToolCall) -> Value {
+    let body = match interface {
+        "codex" => "data: {\"type\":\"response.completed\"}\n\n",
+        _ => "data: [DONE]\n\n",
+    };
+    let message = Message {
+        role: "assistant".into(),
+        content: String::new(),
+        tool_calls: vec![call],
+        tool_call_id: None,
+    };
+    stream_via(interface, body, request("", vec![message])).1
+}
+
+/// `{"cmd":"pwd"}` encoded twice: a JSON string whose content is the object.
+fn double_encoded() -> String {
+    Value::String(json!({"cmd":"pwd"}).to_string()).to_string()
+}
+
+fn chat_call(arguments: Value) -> Value {
+    json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"id":"call-1","function":{"name":"bash","arguments":arguments}}
+    ]}}]})
+}
+
+/// A later chunk of the same chat tool call, carrying only arguments.
+fn chat_fragment(arguments: Value) -> Value {
+    json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"function":{"arguments":arguments}}
+    ]}}]})
+}
+
+fn codex_call(arguments: Value) -> Value {
+    json!({"type":"response.output_item.done","item":{
+        "type":"function_call","call_id":"call-1","name":"bash","arguments":arguments
+    }})
 }
 
 #[test]
@@ -246,4 +366,107 @@ fn chat_endpoint_accepts_v1_bases_and_full_urls() {
     let azure =
         "https://r.openai.azure.com/openai/deployments/d/chat/completions?api-version=2024-10-21";
     assert_eq!(endpoint(azure).unwrap(), azure);
+}
+
+#[test]
+fn tool_arguments_unwrap_encoded_objects_and_keep_everything_else() {
+    use orchid::client::base::tool_arguments;
+    let object = json!({"cmd":"pwd"});
+    let encode = |value: &Value| Value::String(value.to_string());
+    let once = encode(&object);
+    let twice = encode(&once);
+    let thrice = encode(&twice);
+    // Objects, and strings holding an object under up to three encodings.
+    for arguments in [object.clone(), once, twice.clone(), thrice.clone()] {
+        assert_eq!(tool_arguments(arguments), object);
+    }
+    // Deeper encodings keep today's single parse.
+    assert_eq!(tool_arguments(encode(&thrice)), thrice);
+    // Malformed input stays the raw string; other values stay as parsed once.
+    for (arguments, kept) in [
+        ("{bad", json!("{bad")),
+        ("", json!("")),
+        ("[1]", json!([1])),
+        ("\"[1]\"", json!("[1]")),
+        ("\"hello\"", json!("hello")),
+        ("\"{bad\"", json!("{bad")),
+    ] {
+        assert_eq!(tool_arguments(json!(arguments)), kept, "{arguments}");
+    }
+    assert_eq!(tool_arguments(json!([1])), json!([1]));
+    assert_eq!(tool_arguments(Value::Null), Value::Null);
+}
+
+#[test]
+fn chat_client_unwraps_double_encoded_streamed_arguments_and_replays_them_once_encoded() {
+    // Split mid-escape (`"{\` + `"cmd...`): only the completed arguments parse.
+    let encoded = double_encoded();
+    let (head, tail) = encoded.split_at(3);
+    let first = chat_call(json!(head));
+    let second =
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":tail}}]}}]});
+    let calls = tool_calls_via("openai", &[first, second]);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].input, json!({"cmd":"pwd"}));
+    let sent = replayed_via("openai", calls[0].clone());
+    let arguments = &sent["messages"][0]["tool_calls"][0]["function"]["arguments"];
+    assert_eq!(arguments, &json!(r#"{"cmd":"pwd"}"#));
+}
+
+#[test]
+fn chat_client_accepts_object_arguments() {
+    let calls = tool_calls_via("openai", &[chat_call(json!({"cmd":"pwd"}))]);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        (calls[0].call_id.as_str(), calls[0].name.as_str()),
+        ("call-1", "bash")
+    );
+    assert_eq!(calls[0].input, json!({"cmd":"pwd"}));
+}
+
+#[test]
+fn chat_streamed_fragments_win_over_an_object_for_the_same_call() {
+    // Some gateways send `{}` first and then stream the real arguments.
+    let placeholder_first = [
+        chat_call(json!({})),
+        chat_fragment(json!(r#"{"cmd":"#)),
+        chat_fragment(json!(r#""ls"}"#)),
+    ];
+    let calls = tool_calls_via("openai", &placeholder_first);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].input, json!({"cmd":"ls"}));
+    let object_last = [
+        chat_call(json!(r#"{"cmd":"ls"}"#)),
+        chat_fragment(json!({"cmd":"pwd"})),
+    ];
+    assert_eq!(
+        tool_calls_via("openai", &object_last)[0].input,
+        json!({"cmd":"ls"})
+    );
+}
+
+#[test]
+fn codex_client_unwraps_double_encoded_arguments_and_replays_them_once_encoded() {
+    let calls = tool_calls_via("codex", &[codex_call(json!(double_encoded()))]);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].input, json!({"cmd":"pwd"}));
+    let sent = replayed_via("codex", calls[0].clone());
+    assert_eq!(sent["input"][0]["arguments"], json!(r#"{"cmd":"pwd"}"#));
+}
+
+#[test]
+fn codex_client_accepts_object_arguments() {
+    let calls = tool_calls_via("codex", &[codex_call(json!({"cmd":"pwd"}))]);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].call_id, "call-1");
+    assert_eq!(calls[0].input, json!({"cmd":"pwd"}));
+}
+
+#[test]
+fn malformed_arguments_still_pass_through_as_strings() {
+    // Dispatch then rejects them as a tool error the model can correct.
+    let chat = tool_calls_via("openai", &[chat_call(json!("{bad"))]);
+    let codex = tool_calls_via("codex", &[codex_call(json!("{bad"))]);
+    assert_eq!(chat[0].input, json!("{bad"));
+    assert_eq!(codex[0].input, json!("{bad"));
 }

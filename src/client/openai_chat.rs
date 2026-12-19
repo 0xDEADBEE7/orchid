@@ -102,7 +102,10 @@ fn request_body(request: ClientRequest) -> Value {
 struct PendingCall {
     id: String,
     name: String,
+    /// Streamed argument fragments.
     arguments: String,
+    /// Arguments sent whole as an object, as some non-streaming providers do.
+    object: Option<Value>,
 }
 
 /// Parses server-sent events into client events.
@@ -157,20 +160,26 @@ pub fn parse_sse(input: &str) -> Result<Vec<ClientEvent>, ClientError> {
                 if let Some(name) = chunk.pointer("/function/name").and_then(Value::as_str) {
                     call.name.push_str(name);
                 }
-                if let Some(args) = chunk.pointer("/function/arguments").and_then(Value::as_str) {
-                    call.arguments.push_str(args);
+                match chunk.pointer("/function/arguments") {
+                    Some(Value::String(args)) => call.arguments.push_str(args),
+                    Some(object @ Value::Object(_)) => call.object = Some(object.clone()),
+                    _ => {}
                 }
             }
         }
     }
     for (_, call) in calls {
-        // Malformed arguments are passed through as a string; dispatch rejects
-        // them as a tool error the model can correct.
-        let input = serde_json::from_str(&call.arguments).unwrap_or(Value::String(call.arguments));
+        // Normalized once complete: fragments are not valid JSON on their own.
+        // Streamed fragments win; an object (some gateways send `{}` as a
+        // placeholder before streaming) counts only when none arrived.
+        let arguments = match call.object {
+            Some(object) if call.arguments.trim().is_empty() => object,
+            _ => Value::String(call.arguments),
+        };
         events.push(ClientEvent::ToolCall(ToolCall {
             call_id: call.id,
             name: call.name,
-            input,
+            input: super::base::tool_arguments(arguments),
         }));
     }
     events.push(ClientEvent::Done);
