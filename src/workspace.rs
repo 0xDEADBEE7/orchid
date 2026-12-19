@@ -76,6 +76,7 @@ impl Metadata {
 pub(crate) struct Workspace<'a> {
     base: &'a Path,
     roots: Option<&'a [PathBuf]>,
+    temp: Option<&'a Path>,
 }
 
 impl<'a> Workspace<'a> {
@@ -83,7 +84,26 @@ impl<'a> Workspace<'a> {
         Self {
             base,
             roots: agent.workspace.as_deref(),
+            temp: None,
         }
+    }
+
+    pub fn with_temp(mut self, temp: Option<&'a Path>) -> Self {
+        self.temp = temp;
+        self
+    }
+
+    pub fn roots(&self) -> Vec<&Path> {
+        let mut roots = match self.roots {
+            Some(paths) => paths.iter().map(PathBuf::as_path).collect(),
+            None => vec![self.base],
+        };
+        if let Some(temp) = self.temp {
+            if !roots.contains(&temp) {
+                roots.push(temp);
+            }
+        }
+        roots
     }
 
     fn check(&self, resolved: &Path) -> io::Result<()> {
@@ -95,7 +115,7 @@ impl<'a> Workspace<'a> {
             }
             Some(_) => return Err(invalid("session workspace paths must be absolute")),
         };
-        if allowed {
+        if allowed || self.temp.is_some_and(|root| resolved.starts_with(root)) {
             Ok(())
         } else {
             Err(invalid("path is outside the session workspace"))

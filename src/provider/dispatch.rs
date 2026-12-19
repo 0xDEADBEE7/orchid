@@ -66,7 +66,8 @@ fn invoke(settings: &Settings, session: &Session, name: &str, input: &Value) -> 
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     }
     let dir = working_dir(settings, session);
-    let workspace = crate::workspace::Workspace::new(&session.metadata.agent, dir);
+    let workspace = crate::workspace::Workspace::new(&session.metadata.agent, dir)
+        .with_temp(settings.temp_root.as_deref());
     match name {
         "bash" => crate::tools::bash_in(
             settings,

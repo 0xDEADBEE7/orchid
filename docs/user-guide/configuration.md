@@ -121,8 +121,20 @@ terminates with those messages saved. A later `send` can resume the session.
 ## Shell setup
 
 The Bash tool starts a fresh `/bin/bash -c` in the session's working
-directory for each command. Programs use the worker's environment,
-including `PATH`, and their usual configuration files.
+directory for each command. Both the setup shell and the command start
+from an allowlist, not the worker's full environment.
+
+- Host: `HOME`, `USER`, `LOGNAME`, `PATH`, `TZ` if set, and `LANG` (defaults
+  to `en_US.UTF-8`). `SHELL` is `/bin/bash`; Bash sets `PWD`.
+- Session: `ORCHID_BIN`, `ORCHID_CONFIG`, `ORCHID_SESSION_ID`,
+  `ORCHID_PARENT_SESSION_ID` for children, and `ORCHID_MODEL`.
+- `TMPDIR` points to `/tmp/orchid-<uid>/<session-id>/`. Each Bash-enabled worker
+  creates or reuses it. Both directories below `/tmp` must be owned by the
+  worker user with mode `0700`. Cleanup depends on the OS; keep durable
+  work elsewhere.
+- `WORKSPACE` lists file-tool roots separated by spaces, including the
+  canonical session temp path. Paths may contain spaces; don't parse it for access
+  checks. Bash itself runs with the worker's filesystem permissions.
 
 ### Global startup file
 

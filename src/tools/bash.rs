@@ -7,10 +7,95 @@ use crate::{
 use std::{
     ffi::OsStr,
     io,
-    os::unix::ffi::OsStrExt,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt},
+    },
     path::Path,
     process::{Command, Stdio},
 };
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(path) {
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    let meta = path.symlink_metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unsafe temporary directory: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn private_dir_reuses_only_private_directories() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("session");
+    private_dir(&path).unwrap();
+    private_dir(&path).unwrap();
+    let link = base.path().join("link");
+    symlink(&path, &link).unwrap();
+    assert!(private_dir(&link).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(private_dir(&path).is_err());
+}
+
+pub(crate) fn prepare(
+    settings: &mut Settings,
+    session: &crate::model::Session,
+    model: &str,
+) -> io::Result<()> {
+    let context = &mut settings.bash_context;
+    context.push(("ORCHID_MODEL", model.into()));
+    if let Some(parent) = &session.metadata.parent {
+        context.push(("ORCHID_PARENT_SESSION_ID", parent.into()));
+    }
+    let id = uuid::Uuid::parse_str(&session.metadata.id)
+        .map_err(|_| super::invalid("invalid session ID"))?;
+    let uid = unsafe { libc::geteuid() };
+    let parent = Path::new("/tmp").join(format!("orchid-{uid}"));
+    private_dir(&parent)?;
+    let tmp = parent.join(id.to_string());
+    private_dir(&tmp)?;
+    context.push(("TMPDIR", tmp.as_os_str().to_owned()));
+    // macOS resolves /tmp to /private/tmp for file-tool checks.
+    settings.temp_root = Some(tmp.canonicalize()?);
+    Ok(())
+}
+
+fn baseline(shell: &mut Command, settings: &Settings, dir: &Path) {
+    shell.env_clear();
+    for key in ["HOME", "USER", "LOGNAME", "PATH", "TZ"] {
+        if let Some(value) = std::env::var_os(key) {
+            shell.env(key, value);
+        }
+    }
+    let lang = std::env::var_os("LANG").filter(|s| !s.is_empty());
+    shell.env("LANG", lang.unwrap_or_else(|| "en_US.UTF-8".into()));
+    context(shell, settings, dir);
+}
+
+fn context(shell: &mut Command, settings: &Settings, dir: &Path) {
+    let workspace = crate::workspace::Workspace::new(&settings.agent, dir)
+        .with_temp(settings.temp_root.as_deref())
+        .roots()
+        .iter()
+        .map(|p| p.as_os_str())
+        .collect::<Vec<_>>()
+        .join(OsStr::new(" "));
+    shell
+        .env("SHELL", "/bin/bash")
+        .env("WORKSPACE", workspace)
+        .env_remove("ORCHID_PARENT_SESSION_ID")
+        .envs(settings.orchid_env())
+        .envs(settings.bash_context.iter().cloned());
+}
 
 pub(super) fn command(settings: &Settings, dir: &Path) -> io::Result<Command> {
     let mut bash = Command::new("/bin/bash");
@@ -19,20 +104,29 @@ pub(super) fn command(settings: &Settings, dir: &Path) -> io::Result<Command> {
         if !dir.is_dir() {
             return Err(super::invalid("invalid Bash working directory"));
         }
-        apply_setup(&mut bash, settings, setup).map_err(|err| {
+        apply_setup(&mut bash, settings, setup, dir).map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!("bash_setup {}: {err}", setup.file.display()),
             )
         })?;
-        bash.envs(settings.orchid_env());
+        context(&mut bash, settings, dir);
     } else {
-        bash.envs(settings.child_env());
+        baseline(&mut bash, settings, dir);
+        let file = settings.root.join(crate::config::ENV_FILE);
+        if file.is_file() {
+            bash.env("BASH_ENV", file);
+        }
     }
     Ok(bash)
 }
 
-fn apply_setup(bash: &mut Command, settings: &Settings, setup: &BashSetup) -> io::Result<()> {
+fn apply_setup(
+    bash: &mut Command,
+    settings: &Settings,
+    setup: &BashSetup,
+    dir: &Path,
+) -> io::Result<()> {
     let file = expand_home(&setup.file, &settings.root)?.canonicalize()?;
     if !file.is_file() {
         return Err(super::invalid("expected a regular file"));
@@ -50,14 +144,13 @@ fn apply_setup(bash: &mut Command, settings: &Settings, setup: &BashSetup) -> io
             *) exit "$?" ;;
         esac
     "#;
-    let output = Command::new(shell)
+    let mut startup = Command::new(shell);
+    baseline(&mut startup, settings, dir);
+    let output = startup
         .args(flags)
         .args(["-c", script, "orchid-setup"])
         .arg(&file)
         .current_dir(file.parent().unwrap())
-        .envs(settings.orchid_env())
-        .env_remove("BASH_ENV")
-        .env_remove("ENV")
         .stderr(Stdio::null())
         .output()?;
     if !output.status.success() {

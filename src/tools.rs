@@ -6,7 +6,7 @@ use crate::{
 use serde_json::Value;
 use std::{io, path::Path};
 
-mod bash;
+pub(crate) mod bash;
 
 /// Largest tool output, in characters, kept in a session or sent to a model.
 const MAX_OUTPUT: usize = 50_000;
