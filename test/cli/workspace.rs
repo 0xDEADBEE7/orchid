@@ -245,6 +245,40 @@ fn inherited_path_works_without_any_shell_setup() {
 }
 
 #[test]
+fn bash_gets_session_context_without_host_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = &dir.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = bash_session(root, &listener);
+    let session = root.join("sessions").join(&id);
+    let output = super::cli_command(BIN, root)
+        .env("HOST_ONLY", "unexpected")
+        .env("ORCHID_PARENT_SESSION_ID", "wrong")
+        .env("LANG", "")
+        .args(["send", "--id", &id, "start"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let cmd = r#"
+        test -d "$TMPDIR" && test -d "$SCRATCH_DIR" || exit 1
+        echo "$SHELL:$ORCHDID_MODEL:$LANG:${HOST_ONLY-unset}:${ORCHID_PARENT_SESSION_ID-unset}"
+        echo "$WORKSPACE"
+        echo "$TMPDIR:$SCRATCH_DIR"
+    "#;
+    let tmp = session.join("tmp");
+    let scratch = session.join("scratch");
+    assert_eq!(
+        bash_result(root, &id, &listener, cmd),
+        format!(
+            "/bin/bash:local:en_US.UTF-8:unset:unset\n{}/work {1} {2}\n{1}:{2}\n",
+            root.display(),
+            tmp.display(),
+            scratch.display()
+        )
+    );
+}
+
+#[test]
 fn an_existing_session_picks_up_global_bash_setup() {
     let dir = tempfile::tempdir().unwrap();
     let root = &dir.path().canonicalize().unwrap();
@@ -257,7 +291,7 @@ fn an_existing_session_picks_up_global_bash_setup() {
     fs::write(root.join("env.bash"), ". ~/.bashrc\n").unwrap();
     let setup = r#"
         echo called >> "$HOME/seen"
-        unset NO_PROXY
+        test -z "${NO_PROXY+x}" || return 1
         export RC_VALUE=ready
     "#;
     fs::write(root.join(".bashrc"), setup).unwrap();

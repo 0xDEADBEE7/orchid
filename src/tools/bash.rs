@@ -7,10 +7,75 @@ use crate::{
 use std::{
     ffi::OsStr,
     io,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
     path::Path,
     process::{Command, Stdio},
 };
+
+pub(crate) fn prepare(
+    settings: &mut Settings,
+    session: &crate::model::Session,
+    directory: &Path,
+    model: &str,
+) -> io::Result<()> {
+    let context = &mut settings.bash_context;
+    context.push(("ORCHDID_MODEL", model.into()));
+    if let Some(parent) = &session.metadata.parent {
+        context.push(("ORCHID_PARENT_SESSION_ID", parent.into()));
+    }
+    let directory = directory.canonicalize()?;
+    let base = session.metadata.working_dir.as_deref().map(Path::new);
+    let roots = settings
+        .agent
+        .workspace
+        .get_or_insert_with(|| vec![base.unwrap_or(&settings.root).to_owned()]);
+    for (key, name) in [("TMPDIR", "tmp"), ("SCRATCH_DIR", "scratch")] {
+        let path = directory.join(name);
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !path.symlink_metadata()?.is_dir() {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        context.push((key, path.clone().into_os_string()));
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn baseline(shell: &mut Command, settings: &Settings, dir: &Path) {
+    shell.env_clear();
+    for key in ["HOME", "USER", "LOGNAME", "PATH", "TZ"] {
+        if let Some(value) = std::env::var_os(key) {
+            shell.env(key, value);
+        }
+    }
+    let lang = std::env::var_os("LANG").filter(|s| !s.is_empty());
+    shell.env("LANG", lang.unwrap_or_else(|| "en_US.UTF-8".into()));
+    context(shell, settings, dir);
+}
+
+fn context(shell: &mut Command, settings: &Settings, dir: &Path) {
+    let workspace = match &settings.agent.workspace {
+        Some(roots) => roots
+            .iter()
+            .map(|p| p.as_os_str())
+            .collect::<Vec<_>>()
+            .join(OsStr::new(" ")),
+        None => dir.as_os_str().to_owned(),
+    };
+    shell
+        .env("SHELL", "/bin/bash")
+        .env("WORKSPACE", workspace)
+        .env_remove("ORCHID_PARENT_SESSION_ID")
+        .envs(settings.orchid_env())
+        .envs(settings.bash_context.iter().cloned());
+}
 
 pub(super) fn command(settings: &Settings, dir: &Path) -> io::Result<Command> {
     let mut bash = Command::new("/bin/bash");
@@ -19,20 +84,29 @@ pub(super) fn command(settings: &Settings, dir: &Path) -> io::Result<Command> {
         if !dir.is_dir() {
             return Err(super::invalid("invalid Bash working directory"));
         }
-        apply_setup(&mut bash, settings, setup).map_err(|err| {
+        apply_setup(&mut bash, settings, setup, dir).map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!("bash_setup {}: {err}", setup.file.display()),
             )
         })?;
-        bash.envs(settings.orchid_env());
+        context(&mut bash, settings, dir);
     } else {
-        bash.envs(settings.child_env());
+        baseline(&mut bash, settings, dir);
+        let file = settings.root.join(crate::config::ENV_FILE);
+        if file.is_file() {
+            bash.env("BASH_ENV", file);
+        }
     }
     Ok(bash)
 }
 
-fn apply_setup(bash: &mut Command, settings: &Settings, setup: &BashSetup) -> io::Result<()> {
+fn apply_setup(
+    bash: &mut Command,
+    settings: &Settings,
+    setup: &BashSetup,
+    dir: &Path,
+) -> io::Result<()> {
     let file = expand_home(&setup.file, &settings.root)?.canonicalize()?;
     if !file.is_file() {
         return Err(super::invalid("expected a regular file"));
@@ -50,14 +124,13 @@ fn apply_setup(bash: &mut Command, settings: &Settings, setup: &BashSetup) -> io
             *) exit "$?" ;;
         esac
     "#;
-    let output = Command::new(shell)
+    let mut startup = Command::new(shell);
+    baseline(&mut startup, settings, dir);
+    let output = startup
         .args(flags)
         .args(["-c", script, "orchid-setup"])
         .arg(&file)
         .current_dir(file.parent().unwrap())
-        .envs(settings.orchid_env())
-        .env_remove("BASH_ENV")
-        .env_remove("ENV")
         .stderr(Stdio::null())
         .output()?;
     if !output.status.success() {

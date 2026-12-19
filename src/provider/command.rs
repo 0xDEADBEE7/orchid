@@ -17,7 +17,14 @@ pub fn run_command(
     session.metadata.pid = Some(std::process::id());
     let mut settings = settings.for_session(&session);
     // Record setup failures so the session does not stay marked running.
-    let provider = match prompt.and_then(|text| configured_provider(&mut settings, text)) {
+    let provider = match prompt.and_then(|text| {
+        let provider = configured_provider(&mut settings, text)?;
+        if settings.agent.tools.iter().any(|tool| tool == "bash") {
+            let directory = store.path(&id);
+            crate::tools::bash::prepare(&mut settings, &session, &directory, &provider.model)?;
+        }
+        Ok(provider)
+    }) {
         Ok(provider) => provider,
         Err(error) => {
             return finish_failure(store, &settings, &id, session.events.len(), session, error)

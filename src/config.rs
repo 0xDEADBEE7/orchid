@@ -99,6 +99,7 @@ pub struct Settings {
     pub agent: Agent,
     /// Set when acting on a session, whose prompt.md is the system prompt.
     pub session: Option<String>,
+    pub(crate) bash_context: Vec<(&'static str, std::ffi::OsString)>,
 }
 
 impl Settings {
@@ -161,6 +162,7 @@ impl Settings {
         Settings {
             agent: session.metadata.agent.clone(),
             session: Some(session.metadata.id.clone()),
+            bash_context: Vec::new(),
             ..self.clone()
         }
     }
@@ -190,6 +192,7 @@ impl Settings {
             bash_setup: config.bash_setup,
             hooks: config.hooks,
             session: None,
+            bash_context: Vec::new(),
         })
     }
 }
