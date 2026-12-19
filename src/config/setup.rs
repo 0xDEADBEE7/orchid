@@ -1,13 +1,13 @@
 //! `orchid auth add`: guided connection setup for common providers and custom
 //! endpoints. Every prompt has a flag, so scripts can run it without a terminal.
+use super::connection::{model_ids, validate_connection};
 use super::prompt::{flag_value, invalid, read_line, read_secret, Prompter};
-use super::{validate_connection, Connection, Settings};
+use super::{Connection, Settings};
 use serde_json::{json, Map, Value};
 use std::{
     fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
-    time::Duration,
 };
 
 /// A provider: how its connection is written and what the user is asked.
@@ -112,8 +112,11 @@ fn endpoint(settings: &Settings, ui: &Prompter, preset: &Preset, name: &str) -> 
         _ => "Base URL",
     };
     let base_url = ui.ask("--base-url", hint, preset.base_url)?;
+    // Validate the URL before prompting for credentials or saving anything,
+    // even when an explicit --model bypasses discovery.
+    let models_url = crate::client::models_endpoint(&base_url).map_err(io::Error::other)?;
     let key = credential(settings, ui, preset, &base_url, name)?;
-    let model = pick_model(ui, preset, &base_url, key.as_deref())?;
+    let model = pick_model(settings, ui, preset, models_url, key.as_deref())?;
     let mut headers = headers(ui, preset)?;
     let mut connection = json!({"interface": "openai", "base_url": base_url, "model": model});
     match key {
@@ -127,29 +130,22 @@ fn endpoint(settings: &Settings, ui: &Prompter, preset: &Preset, name: &str) -> 
     Ok(connection)
 }
 
-/// Returns the key reference to store: `env.NAME`, or on a terminal (when the
-/// variable is unset) a pasted key saved to a private file as `file.PATH`.
-fn credential(
-    settings: &Settings,
-    ui: &Prompter,
-    preset: &Preset,
-    base_url: &str,
-    name: &str,
-) -> io::Result<Option<String>> {
-    // A provider's key variable is only offered for that provider's own URL.
+/// Suggest a provider's key variable only for its own URL. An explicit
+/// --key-env works for any provider, including keyless local presets.
+fn key_variable(ui: &Prompter, preset: &Preset, base_url: &str) -> io::Result<String> {
     let suggested = if base_url == preset.base_url {
         preset.key_env
     } else {
         ""
     };
-    let asked = !preset.key_env.is_empty() || preset.key == "custom";
-    let key_env = match asked || flag_value(ui.args, "--key-env").is_some() {
-        true => ui.ask(
+    let key_env = match flag_value(ui.args, "--key-env") {
+        Some(name) => name,
+        None if preset.key_env.is_empty() && preset.key != "custom" => return Ok(String::new()),
+        None => ui.ask(
             "--key-env",
             "Environment variable with the API key (blank for none)",
             suggested,
         )?,
-        false => String::new(),
     };
     if !key_env
         .chars()
@@ -160,6 +156,19 @@ fn credential(
             "--key-env takes the name of an environment variable, not the key",
         ));
     }
+    Ok(key_env)
+}
+
+/// Return an environment reference or let an interactive user store a key
+/// privately if the selected variable is missing.
+fn credential(
+    settings: &Settings,
+    ui: &Prompter,
+    preset: &Preset,
+    base_url: &str,
+    name: &str,
+) -> io::Result<Option<String>> {
+    let key_env = key_variable(ui, preset, base_url)?;
     let reference = Some(format!("env.{key_env}")).filter(|_| !key_env.is_empty());
     if reference.is_none() || !ui.interactive || std::env::var_os(&key_env).is_some() {
         return Ok(reference);
@@ -191,15 +200,16 @@ fn credential(
 /// Asks for the model, showing the endpoint's models and defaulting to the
 /// provider's suggestion or the first listed model.
 fn pick_model(
+    settings: &Settings,
     ui: &Prompter,
     preset: &Preset,
-    base_url: &str,
+    models_url: reqwest::Url,
     key: Option<&str>,
 ) -> io::Result<String> {
     if let Some(model) = flag_value(ui.args, "--model") {
         return Ok(model);
     }
-    let models = model_ids(base_url, preset.key == "azure", key);
+    let models = model_ids(&settings.root, models_url, preset.key == "azure", key)?;
     if ui.interactive && !models.is_empty() {
         let shown = models[..models.len().min(12)].join(", ");
         let more = models.len().saturating_sub(12);
@@ -222,36 +232,6 @@ fn pick_model(
             preset.model
         },
     )
-}
-
-/// Lists the endpoint's model IDs (OpenAI-compatible `GET /models`), if it answers.
-fn model_ids(base_url: &str, azure: bool, key: Option<&str>) -> Vec<String> {
-    let base = base_url.trim_end_matches('/');
-    let url = if base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
-    };
-    let mut request = reqwest::blocking::Client::new()
-        .get(url)
-        .timeout(Duration::from_secs(10));
-    if let Some(Ok(key)) = key.map(super::resolve_secret) {
-        request = if azure {
-            request.header("api-key", key)
-        } else {
-            request.bearer_auth(key)
-        };
-    }
-    let body: Value = request
-        .send()
-        .and_then(|response| response.json())
-        .unwrap_or_default();
-    let ids = body["data"].as_array().into_iter().flatten();
-    let mut ids: Vec<String> = ids
-        .filter_map(|model| Some(model["id"].as_str()?.to_owned()))
-        .collect();
-    ids.sort();
-    ids
 }
 
 /// `--header KEY=VALUE` flags, plus (for custom endpoints and Azure, on a

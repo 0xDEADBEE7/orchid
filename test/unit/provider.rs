@@ -97,6 +97,179 @@ fn token_threshold_stops_before_provider_request() {
 }
 
 #[test]
+fn unreadable_prompt_records_a_failure_and_releases_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let settings = Settings::load(dir.path()).unwrap();
+    let store = orchid::Store::new(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    session.metadata.agent.connection = "echo".into();
+    let id = &session.metadata.id;
+    store.create(&session).unwrap();
+    store
+        .deliver(id, Session::message("user", "hi".into()), true)
+        .unwrap();
+    std::fs::remove_file(dir.path().join("sessions").join(id).join("prompt.md")).unwrap();
+    let args = ["--id".into(), id.clone()];
+    let error = orchid::provider::command(&store, &settings, &args).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let failed = store.load(id).unwrap();
+    assert_eq!(failed.metadata.status, orchid::Status::Failed);
+    assert_eq!(failed.metadata.pid, None);
+    assert!(matches!(
+        failed.events.last().unwrap().kind,
+        EventKind::Failure { .. }
+    ));
+}
+
+#[test]
+fn token_estimates_use_the_same_prompt_as_the_running_client() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let store = orchid::Store::new(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    session.metadata.agent.max_tokens = Some(100);
+    session.append(Session::message("user", "hello".into()));
+    store.create_with_prompt(&session, "original").unwrap();
+    let settings = Settings::load(dir.path()).unwrap().for_session(&session);
+    let provider = orchid::provider::ClientProvider {
+        client: Box::new(orchid::client::EchoClient),
+        system_prompt: settings.prompt().unwrap(),
+        model: String::new(),
+        tools: vec![],
+        params: Default::default(),
+    };
+    store
+        .update_with_prompt(&session.metadata.id, &"x".repeat(800), |s| {
+            s.metadata.agent_name = Some("other".into());
+        })
+        .unwrap();
+    assert_eq!(run(&provider, &settings, &mut session).unwrap(), "hello");
+    assert!(session.metadata.token_estimate < 100);
+}
+
+#[test]
+fn token_limit_checks_the_pending_message_before_the_first_request() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    settings.agent.max_tokens = Some(40);
+    let mut session = Session::new(None, None, None);
+    session.append(Session::message("user", "a".repeat(200)));
+    let provider = Counted(AtomicUsize::new(0));
+    let error = run(&provider, &settings, &mut session).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(session.metadata.token_usage.requests, 0);
+}
+
+#[test]
+fn token_limit_counts_the_tool_result_before_the_follow_up_request() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    settings.agent.tools = vec!["fs_read".into()];
+    settings.agent.max_tokens = Some(300);
+    std::fs::write(dir.path().join("config.json"), " ".repeat(4000)).unwrap();
+    let mut session = Session::new(None, None, None);
+    let error = run(&ToolThenText(Cell::new(false)), &settings, &mut session).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(session.metadata.token_usage.requests, 1);
+    assert!(matches!(
+        session.events.last().unwrap().kind,
+        EventKind::ToolResult { .. }
+    ));
+}
+
+struct Measured<'a>(&'a str, u32);
+impl Provider for Measured<'_> {
+    fn system_prompt(&self) -> Option<&str> {
+        Some(self.0)
+    }
+
+    fn stream(&self, _: &Session) -> io::Result<Vec<StreamEvent>> {
+        Ok(vec![
+            StreamEvent::Usage(orchid::model::Usage {
+                input: self.1,
+                ..Default::default()
+            }),
+            StreamEvent::Text("ok".into()),
+        ])
+    }
+}
+
+#[test]
+fn token_limit_adds_only_new_messages_to_the_reported_input() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    let provider = Counted(AtomicUsize::new(0));
+    let mut session = Session::new(None, None, None);
+    session.append(Session::message("user", "old ".repeat(2000)));
+    let measured = Measured(&settings.prompt().unwrap(), 900);
+    run(&measured, &settings, &mut session).unwrap();
+    settings.agent.max_tokens = Some(1000);
+    assert!(run(&provider, &settings, &mut session.clone()).is_ok());
+    session.append(Session::message("user", "new ".repeat(200)));
+    let error = run(&provider, &settings, &mut session).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+    assert_eq!(session.metadata.token_estimate, 900);
+}
+
+#[test]
+fn token_limit_rechecks_the_prompt_after_an_old_worker_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let store = orchid::Store::new(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    session.metadata.agent.max_tokens = Some(100);
+    let settings = Settings::load(dir.path()).unwrap().for_session(&session);
+    let id = session.metadata.id.clone();
+    store.create_with_prompt(&session, "short").unwrap();
+    store
+        .update_with_prompt(&id, &"x".repeat(8000), |_| {})
+        .unwrap();
+    run(&Measured("short", 20), &settings, &mut session).unwrap();
+    store.save(&session).unwrap();
+
+    let mut next = store.load(&id).unwrap();
+    let provider = Counted(AtomicUsize::new(0));
+    let error = run(&provider, &settings, &mut next).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(next.metadata.token_usage, session.metadata.token_usage);
+}
+
+#[test]
+fn a_shorter_prompt_can_fit_even_if_the_previous_input_exceeded_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    run(&Measured(&"x".repeat(8000), 2000), &settings, &mut session).unwrap();
+    settings.agent.max_tokens = Some(100);
+    run(&Measured("short", 20), &settings, &mut session).unwrap();
+    assert_eq!(session.metadata.token_usage.cumulative_input, 2020);
+    assert_eq!(session.metadata.token_estimate, 20);
+}
+
+#[test]
+fn legacy_usage_without_a_known_prompt_requires_a_fresh_estimate() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    settings.agent.max_tokens = Some(100);
+    let mut session = Session::new(None, None, None);
+    session.metadata.token_usage.method = "provider_reported".into();
+    session.metadata.token_usage.requests = 1;
+    session.metadata.token_usage.marginal_input = 20;
+    let error = run(&Measured(&"x".repeat(8000), 20), &settings, &mut session).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(session.metadata.token_usage.requests, 1);
+}
+
+#[test]
 fn cumulative_usage_does_not_count_toward_the_token_limit() {
     let dir = tempfile::tempdir().unwrap();
     orchid::config::init(dir.path()).unwrap();
@@ -206,6 +379,18 @@ fn provider_reported_usage_beats_local_estimate_and_tracks_cached_input() {
     assert_eq!(session.metadata.token_usage.cumulative_cached_input, 80);
     assert_eq!(session.metadata.token_usage.method, "provider_reported");
     assert_eq!(session.events.len(), 1);
+
+    let totals = &mut session.metadata.token_usage;
+    totals.cumulative_input = u64::MAX - 1;
+    totals.cumulative_output = u64::MAX - 1;
+    totals.cumulative_cached_input = u64::MAX - 1;
+    totals.requests = u64::MAX;
+    run(&Reported, &settings, &mut session).unwrap();
+    let totals = session.metadata.token_usage;
+    assert_eq!(totals.cumulative_input, u64::MAX);
+    assert_eq!(totals.cumulative_output, u64::MAX);
+    assert_eq!(totals.cumulative_cached_input, u64::MAX);
+    assert_eq!(totals.requests, u64::MAX);
 }
 
 #[test]
@@ -281,11 +466,17 @@ fn text_with_tool_calls_runs_the_calls_and_bad_arguments_become_tool_errors() {
 
 #[test]
 fn oversized_tool_output_keeps_head_and_tail() {
-    let big = format!("{}{}", "a".repeat(60_000), "z".repeat(10));
+    let big = format!("{}{}", "β".repeat(60_000), "z".repeat(10));
     let clipped = orchid::tools::clip(serde_json::Value::String(big));
     let text = clipped.as_str().unwrap();
-    assert!(text.len() < 50_100 && text.starts_with('a') && text.ends_with("zzzzzzzzzz"));
-    assert!(text.contains("characters truncated"));
+    assert_eq!(text.chars().count(), 50_000);
+    assert!(text.starts_with('β') && text.ends_with("zzzzzzzzzz"));
+    let [head, marker, tail] = text.lines().collect::<Vec<_>>()[..] else {
+        panic!("expected one truncation marker")
+    };
+    let omitted = 60_010 - head.chars().count() - tail.chars().count();
+    assert_eq!(marker, format!("[... {omitted} characters truncated ...]"));
+    assert_eq!(orchid::tools::clip(clipped.clone()), clipped);
     let small = serde_json::json!({"ok": true});
     assert_eq!(orchid::tools::clip(small.clone()), small);
 }

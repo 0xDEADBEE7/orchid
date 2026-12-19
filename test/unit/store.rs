@@ -285,6 +285,42 @@ fn stored_event_lines_round_trip_including_retired_types() {
 }
 
 #[test]
+fn finishing_after_a_failed_drain_keeps_each_queued_event_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let session = Session::new(None, None, None);
+    let id = session.metadata.id.clone();
+    store.create(&session).unwrap();
+    let message = |text: &str| Session::message("user", text.into());
+    let mut worker = store.deliver(&id, message("first"), true).unwrap().unwrap();
+    let queue = || {
+        let event = message("same text");
+        let event_id = event.event_id.clone();
+        assert!(store.deliver(&id, event, true).unwrap().is_none());
+        event_id
+    };
+    let first = queue();
+    let tmp = dir
+        .path()
+        .join("sessions")
+        .join(&id)
+        .join("metadata.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(store.drain(&mut worker).is_err());
+    std::fs::remove_dir(&tmp).unwrap();
+
+    worker.append(orchid::Event::new(orchid::EventKind::Failure {
+        message: "save failed".into(),
+    }));
+    let second = queue();
+    assert!(!store.finish(&mut worker, orchid::Status::Failed).unwrap());
+    let saved = store.load(&id).unwrap();
+    assert_eq!(saved.events.len(), 4);
+    assert_eq!(saved.events[1].event_id, first);
+    assert_eq!(saved.events[3].event_id, second);
+}
+
+#[test]
 fn a_queued_run_request_continues_a_turn_but_never_a_failed_one() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path()).unwrap();
@@ -307,4 +343,143 @@ fn a_queued_run_request_continues_a_turn_but_never_a_failed_one() {
         (done.metadata.status, done.metadata.pid, done.events.len()),
         (orchid::Status::Failed, None, 3)
     );
+}
+
+#[test]
+fn list_metadata_skips_entries_without_valid_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let session = Session::new(Some("kept".into()), None, None);
+    store.create(&session).unwrap();
+    let sessions = dir.path().join("sessions");
+    // A stray directory (e.g. left by a lock on an unknown id), a corrupt
+    // metadata file and a plain file.
+    std::fs::create_dir(sessions.join("stray")).unwrap();
+    std::fs::write(sessions.join("stray").join(".flock"), "").unwrap();
+    std::fs::create_dir(sessions.join("corrupt")).unwrap();
+    std::fs::write(sessions.join("corrupt").join("metadata.json"), "{").unwrap();
+    std::fs::write(sessions.join("notes.txt"), "").unwrap();
+    assert_eq!(store.list_metadata().unwrap(), [session.metadata]);
+}
+
+#[test]
+fn list_metadata_never_reads_event_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    session.append(Session::message("user", "hello".into()));
+    let id = session.metadata.id.clone();
+    store.create(&session).unwrap();
+    let events = dir.path().join("sessions").join(&id).join("events.jsonl");
+    let mut text = std::fs::read_to_string(&events).unwrap();
+    text.push_str("not json\n");
+    std::fs::write(&events, text).unwrap();
+    assert!(store.load(&id).is_err());
+    let ids: Vec<_> = store
+        .list_metadata()
+        .unwrap()
+        .into_iter()
+        .map(|metadata| metadata.id)
+        .collect();
+    assert_eq!(ids, [id]);
+}
+
+#[test]
+fn failed_prompt_write_leaves_the_previous_agent_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let session = Session::new(None, None, None);
+    let id = &session.metadata.id;
+    store.create_with_prompt(&session, "original").unwrap();
+    let prompt = dir.path().join("sessions").join(id).join("prompt.md");
+    // A directory forces the write to fail even when tests run as root.
+    std::fs::rename(&prompt, prompt.with_extension("original")).unwrap();
+    std::fs::create_dir(&prompt).unwrap();
+    let result = store.update_with_prompt(id, "replacement", |s| {
+        s.metadata.agent_name = Some("other".into());
+        s.metadata.agent.connection = "echo".into();
+    });
+    assert!(result.is_err());
+    assert_eq!(store.load(id).unwrap().metadata, session.metadata);
+}
+
+#[test]
+fn finishing_a_worker_cannot_recreate_an_archived_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let session = Session::new(None, None, None);
+    let id = &session.metadata.id;
+    store.create_with_prompt(&session, "original").unwrap();
+    let mut active = store
+        .deliver(id, Session::message("user", "hi".into()), true)
+        .unwrap()
+        .unwrap();
+
+    let error = store.archive(id).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ResourceBusy);
+    assert_eq!(store.load(id).unwrap(), active);
+    store.finish(&mut active, orchid::Status::Idle).unwrap();
+    store.archive(id).unwrap();
+    assert!(store.finish(&mut active, orchid::Status::Idle).is_err());
+    assert!(store.save(&active).is_err());
+    assert!(store.reconcile(id).is_err());
+    assert!(!dir.path().join("sessions").join(id).exists());
+    let prompt = dir.path().join("archive").join(id).join("prompt.md");
+    assert_eq!(std::fs::read_to_string(prompt).unwrap(), "original");
+}
+
+#[test]
+fn failed_message_append_cannot_claim_a_session() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let session = Session::new(None, None, None);
+    let id = &session.metadata.id;
+    store.create(&session).unwrap();
+    let events = dir.path().join("sessions").join(id).join("events.jsonl");
+    let original = fs::metadata(&events).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&events, readonly).unwrap();
+    let send = || store.deliver(id, Session::message("user", "one".into()), true);
+    let failed = send();
+    fs::set_permissions(&events, original).unwrap();
+    assert!(failed.is_err());
+    assert_eq!(store.load(id).unwrap(), session);
+    let retry = send().unwrap().unwrap();
+    assert_eq!(retry.events.len(), 1);
+    assert_eq!(retry.metadata.status, orchid::Status::Running);
+}
+
+#[test]
+fn failed_metadata_publish_restores_prompt_and_event_bytes() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    session.append(Session::message("user", "existing".into()));
+    store.create_with_prompt(&session, "original").unwrap();
+    let id = &session.metadata.id;
+    let path = dir.path().join("sessions").join(id);
+    let metadata = path.join("metadata.json");
+    let backup = path.join("saved.json");
+    let events = path.join("events.jsonl");
+    let original = fs::read(&events).unwrap();
+    let result = store.update_with_prompt(id, "replacement", |s| {
+        // Block the last rename after reading the original session.
+        fs::rename(&metadata, &backup).unwrap();
+        fs::create_dir(&metadata).unwrap();
+        s.append(Session::message("assistant", "extra".into()));
+    });
+    assert!(result.is_err());
+    fs::remove_dir(&metadata).unwrap();
+    fs::rename(backup, metadata).unwrap();
+    assert_eq!(fs::read(&events).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(path.join("prompt.md")).unwrap(),
+        "original"
+    );
+    assert_eq!(store.load(id).unwrap(), session);
+    assert!(!path.join("metadata.json.tmp").exists());
+    assert!(!path.join("prompt.md.tmp").exists());
 }

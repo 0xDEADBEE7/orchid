@@ -1,5 +1,5 @@
 //! Provides the openai chat functionality.
-use super::{Client, ClientError, ClientErrorKind, ClientEvent, ClientRequest};
+use super::{base::token_count, Client, ClientError, ClientErrorKind, ClientEvent, ClientRequest};
 use crate::{
     config::{Credential, ResolvedConnection},
     model::{ToolCall, Usage},
@@ -21,11 +21,10 @@ impl OpenAiChatClient {
 impl Client for OpenAiChatClient {
     /// Streams events for a request.
     fn stream(&self, request: ClientRequest) -> Result<Vec<ClientEvent>, ClientError> {
-        let mut call = reqwest::blocking::Client::builder()
+        let builder = reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(None)
-            .build()
-            .map_err(|error| ClientError::new(ClientErrorKind::Transport, error.to_string()))?
+            .timeout(None);
+        let mut call = super::http::client(self.connection.ca_bundle.as_ref(), builder)?
             .post(endpoint(&self.connection.connection.base_url)?)
             .header("Accept", "text/event-stream")
             .json(&request_body(request));
@@ -44,10 +43,7 @@ impl Client for OpenAiChatClient {
         if !response.status().is_success() {
             return Err(super::base::http_error("OpenAI", response));
         }
-        let text = response
-            .text()
-            .map_err(|error| ClientError::new(ClientErrorKind::Transport, error.to_string()))?;
-        parse_sse(&text)
+        read_stream(std::io::BufReader::new(response))
     }
 }
 
@@ -102,26 +98,77 @@ fn request_body(request: ClientRequest) -> Value {
 struct PendingCall {
     id: String,
     name: String,
+    /// Streamed argument fragments.
     arguments: String,
+    /// Arguments sent whole as an object, as some non-streaming providers do.
+    object: Option<Value>,
+}
+
+impl PendingCall {
+    /// Accumulate one chunk without trying to parse unfinished argument strings.
+    fn push(&mut self, chunk: &Value) {
+        if let Some(id) = chunk.get("id").and_then(Value::as_str) {
+            self.id.push_str(id);
+        }
+        if let Some(name) = chunk.pointer("/function/name").and_then(Value::as_str) {
+            self.name.push_str(name);
+        }
+        match chunk.pointer("/function/arguments") {
+            Some(Value::String(args)) => self.arguments.push_str(args),
+            Some(object @ Value::Object(_)) => self.object = Some(object.clone()),
+            _ => {}
+        }
+    }
+
+    /// Emit one complete tool call.
+    fn into_event(self) -> ClientEvent {
+        // Normalized once complete: fragments are not valid JSON on their own.
+        // Streamed fragments win; an object (some gateways send `{}` as a
+        // placeholder before streaming) counts only when none arrived.
+        let arguments = match self.object {
+            Some(object) if self.arguments.trim().is_empty() => object,
+            _ => Value::String(self.arguments),
+        };
+        ClientEvent::ToolCall(ToolCall {
+            call_id: self.id,
+            name: self.name,
+            input: super::base::tool_arguments(arguments),
+        })
+    }
+}
+
+/// Emit text in wire order and accumulate calls by their stream index.
+fn record_delta(
+    delta: &Value,
+    events: &mut Vec<ClientEvent>,
+    calls: &mut BTreeMap<u64, PendingCall>,
+) {
+    if let Some(content) = delta.get("content").and_then(Value::as_str) {
+        events.push(ClientEvent::TextDelta(content.into()));
+    }
+    if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+        events.push(ClientEvent::ReasoningDelta(reasoning.into()));
+    }
+    let Some(chunks) = delta.get("tool_calls").and_then(Value::as_array) else {
+        return;
+    };
+    for chunk in chunks {
+        let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
+        calls.entry(index).or_default().push(chunk);
+    }
 }
 
 /// Parses server-sent events into client events.
 pub fn parse_sse(input: &str) -> Result<Vec<ClientEvent>, ClientError> {
+    read_stream(input.as_bytes())
+}
+
+/// Chat sends usage after the final choice. Wait for the stream terminator
+/// before releasing any text or assembled calls to the worker.
+fn read_stream(reader: impl std::io::BufRead) -> Result<Vec<ClientEvent>, ClientError> {
     let mut events = Vec::new();
-    let mut calls: BTreeMap<u64, PendingCall> = BTreeMap::new();
-    for line in input.lines() {
-        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-            continue;
-        };
-        if data == "[DONE]" {
-            continue;
-        }
-        let value: Value = serde_json::from_str(data).map_err(|error| {
-            ClientError::new(
-                ClientErrorKind::Protocol,
-                format!("invalid OpenAI stream event: {error}"),
-            )
-        })?;
+    let mut calls = BTreeMap::new();
+    super::base::read_sse("OpenAI", reader, |value| {
         // Some gateways report failures inside a 200 stream.
         if let Some(error) = value.get("error").filter(|error| error.is_object()) {
             let message = error["message"].as_str().unwrap_or("no message");
@@ -131,56 +178,28 @@ pub fn parse_sse(input: &str) -> Result<Vec<ClientEvent>, ClientError> {
                 format!("OpenAI stream error: {message}"),
             ));
         }
-        if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+        let usage = &value["usage"];
+        if let Some(input) = token_count(&usage["prompt_tokens"]) {
             events.push(ClientEvent::Usage(Usage {
-                input: u32_value(usage.get("prompt_tokens")),
-                output: u32_value(usage.get("completion_tokens")),
-                cached_input: u32_value(usage.pointer("/prompt_tokens_details/cached_tokens")),
+                input,
+                output: token_count(&usage["completion_tokens"]).unwrap_or(0),
+                cached_input: token_count(&usage["prompt_tokens_details"]["cached_tokens"])
+                    .unwrap_or(0),
             }));
         }
-        let Some(delta) = value.pointer("/choices/0/delta") else {
-            continue;
-        };
-        if let Some(content) = delta.get("content").and_then(Value::as_str) {
-            events.push(ClientEvent::TextDelta(content.into()));
+        let choice = &value["choices"][0];
+        if let Some(reason @ ("length" | "content_filter")) = choice["finish_reason"].as_str() {
+            return Err(ClientError::new(
+                ClientErrorKind::Protocol,
+                format!("OpenAI response incomplete: {reason}"),
+            ));
         }
-        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
-            events.push(ClientEvent::ReasoningDelta(reasoning.into()));
+        if let Some(delta) = choice.get("delta") {
+            record_delta(delta, &mut events, &mut calls);
         }
-        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for chunk in tool_calls {
-                let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
-                let call = calls.entry(index).or_default();
-                if let Some(id) = chunk.get("id").and_then(Value::as_str) {
-                    call.id.push_str(id);
-                }
-                if let Some(name) = chunk.pointer("/function/name").and_then(Value::as_str) {
-                    call.name.push_str(name);
-                }
-                if let Some(args) = chunk.pointer("/function/arguments").and_then(Value::as_str) {
-                    call.arguments.push_str(args);
-                }
-            }
-        }
-    }
-    for (_, call) in calls {
-        // Malformed arguments are passed through as a string; dispatch rejects
-        // them as a tool error the model can correct.
-        let input = serde_json::from_str(&call.arguments).unwrap_or(Value::String(call.arguments));
-        events.push(ClientEvent::ToolCall(ToolCall {
-            call_id: call.id,
-            name: call.name,
-            input,
-        }));
-    }
+        Ok(false)
+    })?;
+    events.extend(calls.into_values().map(PendingCall::into_event));
     events.push(ClientEvent::Done);
     Ok(events)
-}
-
-/// Performs the u32 value operation.
-fn u32_value(value: Option<&Value>) -> u32 {
-    value
-        .and_then(Value::as_u64)
-        .and_then(|number| number.try_into().ok())
-        .unwrap_or(0)
 }

@@ -72,6 +72,11 @@ impl ClientError {
     }
 }
 
+/// Clamp out-of-range provider counts so they cannot wrap below a token cap.
+pub(super) fn token_count(value: &Value) -> Option<u32> {
+    value.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 /// Classifies an HTTP status. 408, 429 and 5xx are transient, except a 429 for an
 /// exhausted quota and 501/505, which repeat identically.
 pub fn status_kind(status: u16, body: &str) -> ClientErrorKind {
@@ -99,6 +104,61 @@ pub fn error_kind(error: &Value) -> ClientErrorKind {
         }
         _ => ClientErrorKind::Http,
     }
+}
+
+/// Read a provider's JSON events until `[DONE]` or a response-level completion
+/// reported by `on_event`. Callers keep pending text and tools local until then.
+pub(super) fn read_sse(
+    label: &str,
+    reader: impl io::BufRead,
+    mut on_event: impl FnMut(&Value) -> Result<bool, ClientError>,
+) -> Result<(), ClientError> {
+    for line in reader.lines() {
+        let line = line.map_err(|error| {
+            ClientError::new(
+                ClientErrorKind::Transport,
+                format!("{label} stream read failed: {error}"),
+            )
+        })?;
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            return Ok(());
+        }
+        let value = serde_json::from_str(data).map_err(|error| {
+            let kind = if error.is_eof() {
+                ClientErrorKind::Transport
+            } else {
+                ClientErrorKind::Protocol
+            };
+            ClientError::new(kind, format!("invalid {label} stream event: {error}"))
+        })?;
+        if on_event(&value)? {
+            return Ok(());
+        }
+    }
+    Err(ClientError::new(
+        ClientErrorKind::Transport,
+        format!("{label} stream ended before completion"),
+    ))
+}
+
+/// Normalizes a tool call's arguments as the provider sent them. An object is
+/// used as is; a string is parsed, unwrapping up to two more layers of string
+/// encoding to reach an object. Anything else is kept as parsed once, or as the
+/// raw string when malformed, and dispatch rejects it as a tool error the model
+/// can correct.
+pub fn tool_arguments(arguments: Value) -> Value {
+    let Value::String(text) = arguments else {
+        return arguments;
+    };
+    let parsed = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    let decode = |value: &Value| -> Option<Value> { serde_json::from_str(value.as_str()?).ok() };
+    std::iter::successors(decode(&parsed), decode)
+        .take(2)
+        .find(Value::is_object)
+        .unwrap_or(parsed)
 }
 
 /// Builds an error from a failed HTTP response, keeping a bounded body and the

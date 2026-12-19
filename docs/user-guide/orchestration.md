@@ -11,7 +11,8 @@ talking to you while they run:
 1. It creates a worker session and sends it a task. `send` returns immediately.
    Inside a session's tools, `$ORCHID_BIN`, `ORCHID_CONFIG` and
    `ORCHID_SESSION_ID` are set, and `create` records the creating session as
-   the new session's `parent`.
+   the new session's `parent` (an explicit `--parent ID` must be an existing
+   session).
 2. It ends its turn, so it is idle and you can keep chatting.
 3. When the worker's turn ends, the template's global `on-turn-end` hook
    (`hooks/notify-parent.sh`) sends the parent a message:

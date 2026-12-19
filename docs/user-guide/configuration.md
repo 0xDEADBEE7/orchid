@@ -8,9 +8,13 @@ agents/<name>.json       one file per agent
 prompts/<name>.md        system prompts (.txt also accepted)
 connections/<name>.json  LLM endpoints
 auth/tokens/<name>.json  Codex OAuth tokens (written by `orchid auth login <name>`)
+ca-bundle.pem            optional extra CA certificates for HTTPS
 env.bash                 optional shell setup for tool commands and bash hooks
 sessions/<id>/           runtime state, one directory per session
 ```
+
+For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
+[Corporate networks](providers.md#corporate-networks-ca-bundles-and-proxies).
 
 ## Agents
 
@@ -28,7 +32,14 @@ sessions/<id>/           runtime state, one directory per session
 - `connection`: name in `connections/`, or the built-in `echo`.
 - `tools`: tools the model is offered and allowed to run (`bash`, `fs_read`, `fs_edit`).
   File tools are confined to the session's working directory.
-- `max_tokens`: input-token cap checked before each request; negative or absent means none.
+- `max_tokens` sets the input-token cap checked before each request. Omit it
+  or set it to a negative number to disable the cap. If the system prompt
+  matches the one used for the provider's last input count, Orchid adds an
+  estimate for new messages and tool results to that count. Otherwise it
+  estimates the current prompt and full message history. This includes older
+  sessions where the previous prompt is unknown. Orchid estimates one token
+  per four bytes, so the provider's actual count may differ. Cumulative usage
+  never counts toward the cap.
 - `hooks`: run for this agent's sessions after the global hooks in `config.json`.
   See [Hooks](hooks.md).
 
@@ -36,8 +47,10 @@ sessions/<id>/           runtime state, one directory per session
 field `agent`, prompt text in `prompt.md`); editing an agent later affects new
 sessions only. Override the connection per session with
 `orchid create --agent worker --connection codex-sol`. Re-copy an agent into an
-existing session with `orchid session <id> --agent <name>`. To raise one
-session's limit, edit `agent.max_tokens` in its `metadata.json`.
+existing session with `orchid session <id> --agent <name>`. A running worker
+keeps its current agent and prompt, including for queued messages. The next
+worker picks up the change. To raise one session's limit, edit
+`agent.max_tokens` in its `metadata.json`.
 
 ## Connections
 

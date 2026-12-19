@@ -1,5 +1,6 @@
 //! Provides the auth functionality.
 use super::{ClientError, ClientErrorKind};
+use crate::client::http::{self, CaBundle};
 use crate::config::Credential;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -69,10 +70,14 @@ pub fn save(root: &Path, name: &str, tokens: &CodexTokens) -> Result<(), String>
 }
 
 /// Returns a valid access token, refreshing it at most once across concurrent workers.
-pub fn access_token(root: &Path, name: &str) -> Result<CodexTokens, String> {
+pub fn access_token(
+    root: &Path,
+    name: &str,
+    ca_bundle: Option<&CaBundle>,
+) -> Result<CodexTokens, String> {
     load(root, name)?;
-    // A refresh token is single-use, so refreshes are serialised with an flock that the
-    // kernel releases when the process exits. Tokens are re-read once the lock is held.
+    // Refresh tokens are single-use. Hold the lock from the second read until
+    // the refreshed credentials have been saved for other workers.
     let lock = std::fs::File::create(token_path(root, name).with_extension("lock"))
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
@@ -80,26 +85,7 @@ pub fn access_token(root: &Path, name: &str) -> Result<CodexTokens, String> {
     if tokens.expires_at > chrono::Utc::now().timestamp() + 60 {
         return Ok(tokens);
     }
-    let client_id =
-        std::env::var("ORCHID_CODEX_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.into());
-    let response = reqwest::blocking::Client::new()
-        .post(TOKEN_URL)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", tokens.refresh_token.as_str()),
-            ("client_id", client_id.as_str()),
-        ])
-        .send()
-        .map_err(|e| format!("Codex OAuth refresh failed: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Codex OAuth refresh failed (HTTP {})",
-            response.status()
-        ));
-    }
-    let value: serde_json::Value = response
-        .json()
-        .map_err(|_| "invalid OAuth refresh response")?;
+    let value = refresh(&tokens.refresh_token, ca_bundle)?;
     tokens.access_token = value["access_token"]
         .as_str()
         .ok_or("OAuth refresh response missing access token")?
@@ -113,11 +99,40 @@ pub fn access_token(root: &Path, name: &str) -> Result<CodexTokens, String> {
     Ok(tokens)
 }
 
+/// Exchange a single-use refresh token for the provider's OAuth response.
+fn refresh(refresh_token: &str, ca_bundle: Option<&CaBundle>) -> Result<serde_json::Value, String> {
+    let client_id =
+        std::env::var("ORCHID_CODEX_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.into());
+    let response = http::client(ca_bundle, reqwest::blocking::Client::builder())
+        .map_err(|e| e.to_string())?
+        .post(TOKEN_URL)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .map_err(|e| format!("Codex OAuth refresh failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Codex OAuth refresh failed (HTTP {})",
+            response.status()
+        ));
+    }
+    response
+        .json()
+        .map_err(|_| "invalid OAuth refresh response".into())
+}
+
 /// Starts the authentication flow.
 pub fn login(root: &Path, name: &str) -> Result<serde_json::Value, String> {
+    // Built first, so a broken CA bundle fails before the browser opens.
+    let http = http::ca_bundle(root)
+        .and_then(|bundle| http::client(bundle.as_ref(), reqwest::blocking::Client::builder()))
+        .map_err(|e| e.to_string())?;
     let flow = OAuthFlow::start()?;
     let (mut stream, code) = flow.wait_for_callback()?;
-    let value = flow.exchange(&code)?;
+    let value = flow.exchange(&http, &code)?;
     save_tokens(root, name, &value)?;
     let _ = stream
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\nOrchid login successful.\n");
@@ -186,8 +201,12 @@ impl OAuthFlow {
         ))
     }
     /// Performs the exchange operation.
-    fn exchange(&self, code: &str) -> Result<serde_json::Value, String> {
-        let response = reqwest::blocking::Client::new()
+    fn exchange(
+        &self,
+        http: &reqwest::blocking::Client,
+        code: &str,
+    ) -> Result<serde_json::Value, String> {
+        let response = http
             .post(TOKEN_URL)
             .form(&[
                 ("grant_type", "authorization_code"),

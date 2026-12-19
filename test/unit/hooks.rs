@@ -17,6 +17,18 @@ fn script(dir: &std::path::Path, name: &str, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn command(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_orchid"))
+        .env_remove("ORCHID_HOOK_DEPTH")
+        .arg("--config")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
 #[test]
 fn sync_hook_receives_versioned_session_envelope_after_persist() {
     let dir = tempfile::tempdir().unwrap();
@@ -180,4 +192,109 @@ fn a_bash_hook_runs_the_roots_env_bash_first_and_a_sh_hook_does_not() {
     assert_eq!(out("env.sh"), "[loaded]\n");
     // bash as `sh` ignores BASH_ENV.
     assert_eq!(out("sh.sh"), "[]\n");
+}
+
+#[test]
+fn hook_timeout_stops_descendants_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut settings = settings(root);
+    script(
+        root,
+        "guard.sh",
+        "(: > started; sleep 2; : > late) >/dev/null 2>&1 &\nwait",
+    );
+    settings.hooks.insert(
+        "on-event".into(),
+        vec![HookDefinition {
+            script: "guard.sh".into(),
+            timeout: Some(1),
+        }],
+    );
+    let mut session = Session::new(None, None, None);
+    session.append(Session::message("user", "test".into()));
+
+    assert!(fire_events(&settings, &session, 0).is_none());
+    assert!(root.join("started").exists());
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(!root.join("late").exists());
+}
+
+#[test]
+fn a_nested_hook_timeout_lets_the_outer_hook_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root).unwrap();
+    fs::write(
+        root.join("config.json"),
+        r#"{"hooks":{"on-event":[{"script":"outer","timeout":5},{"script":"inner","timeout":1}]}}"#,
+    )
+    .unwrap();
+    script(
+        root,
+        "outer",
+        r#"[ "$ORCHID_HOOK_DEPTH" = 1 ] || exit 0
+           "$ORCHID_BIN" send --no-run --id "$ORCHID_SESSION_ID" nested && : > resumed"#,
+    );
+    script(
+        root,
+        "inner",
+        r#"[ "$ORCHID_HOOK_DEPTH" = 2 ] || exit 0
+           : > started; sleep 2; : > late"#,
+    );
+    let created = command(root, &["create", "--connection", "echo"]);
+    let id = created["id"].as_str().unwrap();
+    command(root, &["send", "--no-run", "--id", id, "hello"]);
+    assert!(root.join("started").exists());
+    assert!(root.join("resumed").exists());
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert!(!root.join("late").exists());
+}
+
+#[test]
+fn stop_cancels_the_active_worker_hook_and_its_descendants() {
+    check_hook_cancellation(
+        r#"grep -q '"role":"assistant"' || exit 0
+           [ ! -f started ] || exit 0
+           (: > started; sleep 1; : > late) >/dev/null 2>&1 &
+           wait"#,
+    );
+}
+
+#[test]
+fn stop_reaches_nested_hooks_even_when_the_script_ignores_term() {
+    check_hook_cancellation(
+        r#"case "$ORCHID_HOOK_DEPTH" in
+             1) [ ! -f started ] && grep -q '"role":"assistant"' || exit 0 ;;
+             3) trap '' TERM; : > started; sleep 1; : > late; exit 0 ;;
+           esac
+           "$ORCHID_BIN" send --no-run --id "$ORCHID_SESSION_ID" nested"#,
+    );
+}
+
+fn check_hook_cancellation(body: &str) {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root).unwrap();
+    fs::write(
+        root.join("config.json"),
+        r#"{"hooks":{"on-event":[{"script":"guard.sh","timeout":10}]}}"#,
+    )
+    .unwrap();
+    script(root, "guard.sh", body);
+    let created = command(root, &["create", "--connection", "echo"]);
+    let id = created["id"].as_str().unwrap();
+    command(root, &["send", "--id", id, "hello"]);
+    let start = Instant::now();
+    while !root.join("started").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "hook never started"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(command(root, &["stop", id])["status"], "cancelled");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!root.join("late").exists());
 }

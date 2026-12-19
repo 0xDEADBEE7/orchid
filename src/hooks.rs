@@ -9,9 +9,13 @@ use serde_json::json;
 use std::{
     env, fs,
     io::{self, Read},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
-    sync::mpsc,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -96,6 +100,7 @@ fn run(
     let stdin = fs::File::open(&path);
     let _ = fs::remove_file(&path);
     let working_dir = session.metadata.working_dir.as_deref();
+    let _stop = HookStop::defer(session, depth)?;
     let mut child = Command::new(executable(settings, &hook.script))
         .current_dir(working_dir.map_or_else(|| settings.root.clone(), PathBuf::from))
         .envs(settings.child_env())
@@ -105,7 +110,20 @@ fn run(
         .stdin(stdin?)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()?;
+    let stderr = capture_stderr(&mut child);
+    let timeout = Duration::from_secs(hook.timeout.unwrap_or(30));
+    let status = wait(&mut child, timeout, depth + 1)?;
+    // A backgrounded grandchild may hold stderr open. Don't wait for it to exit.
+    let text = stderr
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_default();
+    Ok((status, text))
+}
+
+/// Drain the pipe concurrently so a verbose hook cannot block on stderr.
+fn capture_stderr(child: &mut Child) -> mpsc::Receiver<String> {
     let stderr = child.stderr.take();
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -116,21 +134,79 @@ fn run(
         }
         let _ = sender.send(text);
     });
-    let deadline = Instant::now() + Duration::from_secs(hook.timeout.unwrap_or(30));
+    receiver
+}
+
+/// Reap the hook, killing its entire group on timeout or worker cancellation.
+fn wait(child: &mut Child, timeout: Duration, depth: u32) -> io::Result<ExitStatus> {
+    let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            // A backgrounded grandchild may hold stderr open; don't wait for it.
-            let stderr = receiver
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap_or_default();
-            return Ok((status, stderr));
+            return Ok(status);
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+        if STOP_REQUESTED.load(Ordering::Relaxed) || start.elapsed() >= timeout {
+            cancel(child, depth);
             return Err(io::Error::new(io::ErrorKind::TimedOut, "hook timed out"));
         }
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A nested CLI belongs to this group but its hook leads a new one. Give the
+/// CLI time to relay TERM and clean up that group before we kill the CLI too.
+fn cancel(child: &mut Child, depth: u32) {
+    // SAFETY: process_group(0) made this unreaped child the group leader.
+    // Its PID cannot be reused until after both signals.
+    let signal = |sig| unsafe { libc::killpg(child.id() as libc::pid_t, sig) };
+    if depth < MAX_DEPTH && signal(libc::SIGTERM) == 0 {
+        // These waits overlap. Inner groups escalate first, with several
+        // polling intervals per level, well within stop's two-second deadline.
+        thread::sleep(Duration::from_millis(60) * (MAX_DEPTH - depth));
+    }
+    if signal(libc::SIGKILL) != 0 {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+// A normal SIGTERM would leave the hook's separate group running. Defer exit
+// until the wait loop cleans it up, including in CLIs launched by other hooks.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+struct HookStop(libc::sigaction);
+
+impl HookStop {
+    /// Workers receive TERM from `stop`, nested CLIs from the enclosing hook.
+    fn defer(session: &Session, depth: u32) -> io::Result<Option<Self>> {
+        if depth == 0 && session.metadata.pid != Some(std::process::id()) {
+            return Ok(None);
+        }
+        extern "C" fn request_stop(_: libc::c_int) {
+            STOP_REQUESTED.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: initialize a POSIX signal action with an empty mask and a
+        // handler that only performs an atomic store. Save the old action for Drop.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = request_stop as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            let mut old = std::mem::MaybeUninit::uninit();
+            if libc::sigaction(libc::SIGTERM, &action, old.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(Self(old.assume_init())))
+        }
+    }
+}
+
+impl Drop for HookStop {
+    fn drop(&mut self) {
+        // SAFETY: defer saved the previous action for this signal.
+        unsafe { libc::sigaction(libc::SIGTERM, &self.0, std::ptr::null_mut()) };
+        if STOP_REQUESTED.load(Ordering::Relaxed) {
+            std::process::exit(128 + libc::SIGTERM);
+        }
     }
 }
 

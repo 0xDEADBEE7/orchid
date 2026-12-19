@@ -12,6 +12,7 @@ fi
 
 WORKDIR="$CONFIG/session-storage-smoke-working-dir"
 mkdir -p "$WORKDIR"
+WORKDIR=$(CDPATH= cd -- "$WORKDIR" && pwd -P)
 
 echo "=== session storage smoke test ==="
 echo "config: $CONFIG"
@@ -19,7 +20,7 @@ echo "binary: $BIN"
 
 echo
 echo "=== create ==="
-CREATE=$($BIN --config "$CONFIG" create \
+CREATE=$("$BIN" --config "$CONFIG" create \
   --label session-storage-smoke \
   --working-dir "$WORKDIR")
 ID=$(printf '%s\n' "$CREATE" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -51,7 +52,7 @@ assert metadata["id"] == sys.argv[2]
 assert metadata["label"] == "session-storage-smoke"
 assert metadata["working_dir"] == sys.argv[3]
 assert metadata["status"] == "idle"
-assert metadata["agent"] == "default"
+assert metadata["agent_name"] == "default"
 assert "last_message" not in metadata
 print(json.dumps(metadata, indent=2))
 PY
@@ -60,18 +61,18 @@ test ! -s "$EVENTS"
 
 echo
 echo "=== update session ==="
-UPDATED=$($BIN --config "$CONFIG" session "$ID" --agent default)
+UPDATED=$("$BIN" --config "$CONFIG" session "$ID" --agent default)
 printf '%s\n' "$UPDATED"
 
 echo
 echo "=== send ==="
-$BIN --config "$CONFIG" send --id "$ID" "session storage smoke test"
+"$BIN" --config "$CONFIG" send --id "$ID" "session storage smoke test"
 
 echo
 echo "=== await ==="
-$BIN --config "$CONFIG" await "$ID" --timeout 30
+"$BIN" --config "$CONFIG" await "$ID" --timeout 30
 
-GET=$($BIN --config "$CONFIG" get "$ID")
+GET=$("$BIN" --config "$CONFIG" get "$ID")
 SESSION_JSON=$GET python3 - "$ID" <<'PY'
 import json
 import os
@@ -104,14 +105,14 @@ for index, line in enumerate(open(sys.argv[1]), 1):
     print(json.dumps(event, indent=2))
 PY
 
-LIST=$($BIN --config "$CONFIG" list)
+LIST=$("$BIN" --config "$CONFIG" list)
 LIST_JSON=$LIST python3 - "$ID" <<'PY'
 import json
 import os
 import sys
 
 sessions = json.loads(os.environ["LIST_JSON"])["sessions"]
-assert any(session["metadata"]["id"] == sys.argv[1] for session in sessions)
+assert any(session["id"] == sys.argv[1] for session in sessions)
 print("session list: ok")
 PY
 

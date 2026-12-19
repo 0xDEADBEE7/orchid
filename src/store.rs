@@ -1,12 +1,14 @@
 //! Provides the store functionality.
-use crate::model::{Event, EventKind, LogRecord, Session, Status};
+use crate::model::{Event, EventKind, LogRecord, Metadata, Session, Status};
 use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
+mod persist;
 mod queue;
+use persist::append_serialized;
 
 #[derive(Debug, Clone)]
 /// Performs the Store operation.
@@ -31,26 +33,55 @@ impl Store {
         self.create_with_prompt(session, "")
     }
 
-    /// Performs the create with prompt operation.
+    /// Publish metadata only once the new session's files are ready.
     pub fn create_with_prompt(&self, session: &Session, prompt: &str) -> io::Result<()> {
-        let _lock = SessionLock::acquire(&self.path(&session.metadata.id))?;
-        self.save_unlocked_with_prompt(session, Some(prompt))
+        let dir = self.path(&session.metadata.id);
+        persist::create(&dir, || persist::save(&dir, session, Some(prompt)))
     }
 
-    /// Loads data from persistent storage.
+    /// Read metadata and events from the same save.
     pub fn load(&self, id: &str) -> io::Result<Session> {
-        let dir = self.path(id);
-        let metadata = serde_json::from_slice(&fs::read(dir.join("metadata.json"))?)
-            .map_err(io::Error::other)?;
-        let events = read_jsonl(&dir.join("events.jsonl"))?;
+        let _lock = self.read_lock(id)?;
+        self.load_unlocked(id)
+    }
+
+    /// Keep the worker's prompt and agent together. Return a prompt read
+    /// error separately so the worker can still record a failed turn.
+    pub(crate) fn load_for_worker(&self, id: &str) -> io::Result<(Session, io::Result<String>)> {
+        let _lock = self.read_lock(id)?;
+        let session = self.load_unlocked(id)?;
+        Ok((session, fs::read_to_string(self.path(id).join("prompt.md"))))
+    }
+
+    // Older sessions may have no lock file until their first write.
+    fn read_lock(&self, id: &str) -> io::Result<Option<fs::File>> {
+        let lock = match fs::File::open(self.path(id).join(".flock")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        lock.lock_shared()?;
+        Ok(Some(lock))
+    }
+
+    fn load_unlocked(&self, id: &str) -> io::Result<Session> {
+        let metadata = self.metadata(id)?;
+        let events = read_jsonl(&self.path(id).join("events.jsonl"))?;
         Ok(Session { metadata, events })
+    }
+
+    /// Reads only a session's `metadata.json`. It is replaced atomically, so no
+    /// lock is needed, and nothing is created.
+    pub fn metadata(&self, id: &str) -> io::Result<Metadata> {
+        serde_json::from_slice(&fs::read(self.path(id).join("metadata.json"))?)
+            .map_err(io::Error::other)
     }
 
     /// Marks a session whose worker died as failed, answering any open tool
     /// calls. Also returns the index of the first event it added, if any.
     pub fn reconcile(&self, id: &str) -> io::Result<(Session, Option<usize>)> {
         let _lock = SessionLock::acquire(&self.path(id))?;
-        let mut session = self.load(id)?;
+        let mut session = self.load_unlocked(id)?;
         let before = session.events.len();
         if session.metadata.status == Status::Running
             && !session.metadata.pid.is_some_and(process_alive)
@@ -77,7 +108,7 @@ impl Store {
     pub fn append_event(&self, id: &str, event: crate::model::Event) -> io::Result<Session> {
         let dir = self.path(id);
         let _lock = SessionLock::acquire(&dir)?;
-        let mut session = self.load(id)?;
+        let mut session = self.load_unlocked(id)?;
         session.append(event);
         self.save_unlocked(&session)?;
         Ok(session)
@@ -87,41 +118,18 @@ impl Store {
     fn save_unlocked(&self, session: &Session) -> io::Result<()> {
         let mut session = session.clone();
         self.preserve_external_fields(&mut session)?;
-        self.save_unlocked_with_prompt(&session, None)
+        persist::save(&self.path(&session.metadata.id), &session, None)
     }
 
     /// Keeps fields that other commands (`set`, `session`) may have changed on disk
     /// while a long-lived in-memory copy was held, e.g. by a worker.
     fn preserve_external_fields(&self, session: &mut Session) -> io::Result<()> {
-        let path = self.path(&session.metadata.id).join("metadata.json");
-        if !path.exists() {
-            return Ok(());
-        }
-        let current: crate::model::Metadata =
-            serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
+        let current = self.metadata(&session.metadata.id)?;
         session.metadata.agent = current.agent;
         session.metadata.agent_name = current.agent_name;
         session.metadata.policy = current.policy;
         session.metadata.label = current.label;
         session.metadata.working_dir = current.working_dir;
-        Ok(())
-    }
-
-    /// Performs the save unlocked with prompt operation.
-    fn save_unlocked_with_prompt(&self, session: &Session, prompt: Option<&str>) -> io::Result<()> {
-        let dir = self.path(&session.metadata.id);
-        fs::create_dir_all(&dir)?;
-        write_json(&dir.join("metadata.json"), &session.metadata)?;
-        append_events(&dir.join("events.jsonl"), &session.events)?;
-        let prompt_path = dir.join("prompt.md");
-        if let Some(prompt) = prompt {
-            fs::write(&prompt_path, prompt)?;
-        } else if !prompt_path.exists() {
-            fs::write(&prompt_path, "")?;
-        }
-        if !dir.join("logs.jsonl").exists() {
-            fs::write(dir.join("logs.jsonl"), "")?;
-        }
         Ok(())
     }
 
@@ -156,11 +164,31 @@ impl Store {
         Ok(sessions)
     }
 
-    /// Performs the archive operation.
+    /// Lists every session's metadata without reading event streams; entries
+    /// without a valid `metadata.json` (e.g. stray directories) are skipped.
+    pub fn list_metadata(&self) -> io::Result<Vec<Metadata>> {
+        Ok(fs::read_dir(self.root.join("sessions"))?
+            .filter_map(|entry| self.metadata(entry.ok()?.file_name().to_str()?).ok())
+            .collect())
+    }
+
+    /// Serialize deletion with worker claims and releases. A running worker
+    /// must finish or be stopped before its session can move.
     pub fn archive(&self, id: &str) -> io::Result<()> {
+        let dir = self.path(id);
+        let _lock = SessionLock::acquire(&dir)?;
+        let metadata = self.metadata(id)?;
+        if metadata.status == Status::Running || metadata.pid.is_some_and(process_alive) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!(
+                    "session {id} is running. Wait for it to finish or stop it before deleting"
+                ),
+            ));
+        }
         let archive = self.root.join("archive");
         fs::create_dir_all(&archive)?;
-        fs::rename(self.path(id), archive.join(id))
+        fs::rename(dir, archive.join(id))
     }
 
     /// Performs the update with prompt operation.
@@ -169,9 +197,9 @@ impl Store {
         F: FnOnce(&mut Session),
     {
         let _lock = SessionLock::acquire(&self.path(id))?;
-        let mut session = self.load(id)?;
+        let mut session = self.load_unlocked(id)?;
         edit(&mut session);
-        self.save_unlocked_with_prompt(&session, Some(prompt))?;
+        persist::save(&self.path(id), &session, Some(prompt))?;
         Ok(session)
     }
 
@@ -181,9 +209,9 @@ impl Store {
         F: FnOnce(&mut Session),
     {
         let _lock = SessionLock::acquire(&self.path(id))?;
-        let mut session = self.load(id)?;
+        let mut session = self.load_unlocked(id)?;
         edit(&mut session);
-        self.save_unlocked_with_prompt(&session, None)?;
+        persist::save(&self.path(id), &session, None)?;
         Ok(session)
     }
 
@@ -203,7 +231,6 @@ struct SessionLock {
 impl SessionLock {
     /// Blocks until the session lock is held.
     fn acquire(dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -221,44 +248,6 @@ pub fn process_alive(pid: u32) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
-}
-
-/// Performs the append events operation.
-fn append_events<T: serde::Serialize>(path: &Path, events: &[T]) -> io::Result<()> {
-    if !path.exists() {
-        fs::File::create(path)?;
-    }
-    let existing = event_count(path)?;
-    if existing > events.len() {
-        return Err(io::Error::other("event stream cannot shrink"));
-    }
-    if existing == events.len() {
-        return Ok(());
-    }
-    append_serialized(path, &events[existing..])
-}
-
-/// Counts stored events (non-blank lines) without parsing them.
-fn event_count(path: &Path) -> io::Result<usize> {
-    let text = fs::read_to_string(path)?;
-    Ok(text.lines().filter(|line| !line.trim().is_empty()).count())
-}
-
-/// Performs the append serialized operation.
-fn append_serialized<T: serde::Serialize>(path: &Path, events: &[T]) -> io::Result<()> {
-    use std::io::Write;
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    for event in events {
-        writeln!(
-            file,
-            "{}",
-            serde_json::to_string(event).map_err(io::Error::other)?
-        )?;
-    }
-    Ok(())
 }
 
 /// Performs the append log operation.
@@ -282,16 +271,6 @@ fn level_rank(level: &str) -> u8 {
         "error" => 3,
         _ => 1,
     }
-}
-
-/// Writes JSON to a temporary file and renames it, so readers never see a partial file.
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(value).map_err(io::Error::other)?,
-    )?;
-    fs::rename(tmp, path)
 }
 
 /// Performs the read jsonl operation.

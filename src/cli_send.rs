@@ -1,5 +1,5 @@
 //! Provides the cli send functionality.
-use crate::cli_args::{invalid, positional, value};
+use crate::cli_args::{checked_value, invalid, options, positional};
 use orchid::{
     config::Settings,
     model::{Session, Status},
@@ -13,16 +13,23 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Performs the send operation.
+/// Parse flags only before the separator so even a flag can be sent literally.
 pub fn send(store: &Store, settings: &Settings, args: &[String]) -> io::Result<String> {
-    let (id, message) = request(args)?;
-    run_send(
-        store,
-        settings,
-        &id,
-        &message,
-        args.iter().any(|arg| arg == "--no-run"),
-    )
+    let flags = options(args);
+    if flags.iter().any(|arg| arg == "--await") {
+        return Err(invalid("send does not support --await; use await <ID>"));
+    }
+    let no_run = flags.iter().any(|arg| arg == "--no-run");
+    let id = checked_value(flags, "--id")?.ok_or_else(|| invalid("send requires --id"))?;
+    let known = |s: &str| matches!(s, "--id" | "--no-run") || s.starts_with("--id=");
+    if let Some(flag) = flags.iter().find(|s| s.starts_with('-') && !known(s)) {
+        return Err(invalid(&format!("send: unknown flag {flag}")));
+    }
+    let messages = positional(args, "--id");
+    let message = messages
+        .first()
+        .ok_or_else(|| invalid("send requires a message"))?;
+    run_send(store, settings, &id, message, no_run)
 }
 
 /// Performs the run send operation.
@@ -76,7 +83,13 @@ fn start_worker(store: &Store, settings: &Settings, id: &str) -> io::Result<Stri
             return Err(error);
         }
     };
-    store.update(id, |session| session.metadata.pid = Some(child.id()))?;
+    // A fast worker may already have released the session or another sender
+    // may have claimed it while the worker was starting.
+    store.update(id, |session| {
+        if session.metadata.pid == Some(std::process::id()) {
+            session.metadata.pid = Some(child.id());
+        }
+    })?;
     settings.log(
         id,
         "info",
@@ -84,19 +97,6 @@ fn start_worker(store: &Store, settings: &Settings, id: &str) -> io::Result<Stri
         serde_json::json!({"pid": child.id()}),
     );
     Ok(serde_json::json!({"id":id,"status":Status::Running,"pid":child.id()}).to_string())
-}
-
-/// Builds and validates a request.
-fn request(args: &[String]) -> io::Result<(String, String)> {
-    if args.iter().any(|arg| arg == "--await") {
-        return Err(invalid("send does not support --await; use await <ID>"));
-    }
-    let id = value(args, "--id").ok_or_else(|| invalid("send requires --id"))?;
-    let message = positional(args)
-        .first()
-        .ok_or_else(|| invalid("send requires a message"))?
-        .clone();
-    Ok((id, message))
 }
 
 /// Performs the spawn worker operation.

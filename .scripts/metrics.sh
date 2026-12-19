@@ -8,17 +8,21 @@ warn() { echo -e "${YELLOW}  ⚠  $1${RESET}"; }
 error() { echo -e "${RED}  ✖  $1${RESET}"; }
 ok() { echo -e "${GREEN}  ✔  $1${RESET}"; }
 
-section "Lines of Code (cloc)"
+section "Rust lines of code (cloc)"
 if command -v cloc >/dev/null 2>&1; then
-  cloc src --quiet
+  echo "src/ including inline tests"
+  cloc src --quiet --include-lang=Rust
+  echo "test/ external tests"
+  cloc test --quiet --include-lang=Rust
 else
   warn "cloc not found — install with: brew install cloc"
 fi
 
-section "File Size Warnings"
-red=0; yellow=0
+section "Source file sizes (physical lines)"
+red=0; yellow=0; total=0
 while IFS= read -r file; do
   loc=$(wc -l < "$file" | tr -d ' ')
+  total=$((total + loc))
   if [ "$loc" -ge "$RED_LOC" ]; then error "$file → $loc lines"; red=$((red + 1));
   elif [ "$loc" -ge "$WARN_LOC" ]; then warn "$file → $loc lines"; yellow=$((yellow + 1)); fi
 done < <(find src -name '*.rs' -print | sort)
@@ -26,11 +30,14 @@ done < <(find src -name '*.rs' -print | sort)
 [ "$yellow" -gt 0 ] && warn "$yellow source file(s) in yellow zone"
 [ "$red" -gt 0 ] && error "$red source file(s) in red zone — refactor before adding code"
 
-section "Complexity & Maintainability (assay)"
-if command -v assay >/dev/null 2>&1; then
-  assay $(find src -name '*.rs' -print | sort)
+section "Complexity (Topo)"
+if command -v topo >/dev/null 2>&1; then
+  echo "src/ including inline tests"
+  topo score --guide --limit 20 src
+  echo "test/ external tests"
+  topo score --tests --limit 20 test
 else
-  warn "assay not found — skipping complexity metrics"
+  warn "topo not found — skipping complexity metrics"
 fi
 
 section "Binary Size"
@@ -43,4 +50,4 @@ fi
 
 section "Summary"
 [ "$red" -eq 0 ] && ok "No red-zone source files"
-echo "Production Rust LOC: $(find src -name '*.rs' -print0 | xargs -0 cat | wc -l | tr -d ' ')"
+echo "src/ contains $total physical Rust lines including comments, blanks and inline tests"

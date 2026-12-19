@@ -14,10 +14,21 @@ pub fn execute<F: FnMut(&Session) -> Option<String>>(
     calls: Vec<(String, Value)>,
     progress: &mut F,
 ) -> io::Result<()> {
+    try_execute(settings, session, calls, &mut |s| Ok(progress(s)))
+}
+
+/// Stop the batch on a persistence error, before running the tool or any
+/// later call. A policy block still produces a result the model can handle.
+pub(super) fn try_execute(
+    settings: &Settings,
+    session: &mut Session,
+    calls: Vec<(String, Value)>,
+    progress: &mut impl FnMut(&Session) -> io::Result<Option<String>>,
+) -> io::Result<()> {
     for (name, input) in calls {
         let call_id = uuid::Uuid::new_v4().to_string();
         append_call(session, &call_id, &name, &input);
-        let blocked = progress(session).or_else(|| {
+        let blocked = progress(session)?.or_else(|| {
             let call = session.events.last()?;
             crate::hooks::fire(settings, "on-tool-call", call, session)
         });

@@ -55,12 +55,25 @@ printf 'Session: %s\n' "$SESSION_ID"
 "$ORCHID_BIN" --config "$SMOKE_CONFIG" send --id "$SESSION_ID" \
     "Reply with exactly: $SMOKE_EXPECTED"
 
+# await returns a JSON status even for failed turns (1) and timeouts (2).
+AWAIT_EXIT=0
 AWAIT_RESULT=$("$ORCHID_BIN" --config "$SMOKE_CONFIG" await "$SESSION_ID" \
-    --timeout "$SMOKE_TIMEOUT")
-STATUS=$(printf '%s\n' "$AWAIT_RESULT" | jq -er \
-    --arg id "$SESSION_ID" '.sessions[] | select(.id == $id) | .status') \
-    || fail "session did not reach a terminal state: $AWAIT_RESULT"
-[ "$STATUS" = "idle" ] || fail "session finished with status '$STATUS'"
+    --timeout "$SMOKE_TIMEOUT") || AWAIT_EXIT=$?
+if [ "$AWAIT_EXIT" -gt 2 ] || [ -z "$AWAIT_RESULT" ]; then
+    fail "await exited with code $AWAIT_EXIT"
+fi
+SESSION=$(printf '%s\n' "$AWAIT_RESULT" | jq -ec \
+    --arg id "$SESSION_ID" '.sessions[] | select(.id == $id)') \
+    || fail "missing session status for $SESSION_ID"
+STATUS=$(printf '%s\n' "$SESSION" | jq -er '.status') || fail "missing status for $SESSION_ID"
+if [ "$STATUS" = "running" ]; then
+    "$ORCHID_BIN" --config "$SMOKE_CONFIG" stop "$SESSION_ID" >/dev/null
+    fail "smoke test timed out. Test worker stopped."
+fi
+if [ "$STATUS" != "idle" ]; then
+    REASON=$(printf '%s\n' "$SESSION" | jq -r '.reason // "no reason reported"')
+    fail "session $STATUS: $REASON"
+fi
 
 GET_RESULT=$("$ORCHID_BIN" --config "$SMOKE_CONFIG" get "$SESSION_ID" --last-message)
 ACTUAL=$(printf '%s\n' "$GET_RESULT" | jq -er '.last_message') \

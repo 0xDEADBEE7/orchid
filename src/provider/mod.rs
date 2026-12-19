@@ -1,5 +1,5 @@
 //! Provides the mod functionality.
-use crate::model::{EventKind, Session, Usage};
+use crate::model::{Event, EventKind, Session, Usage};
 use serde_json::Value;
 use std::io;
 
@@ -12,6 +12,11 @@ pub use defs::tools as tool_definitions;
 pub use lifecycle::{run, run_with_progress};
 
 pub trait Provider {
+    /// Providers that keep their own prompt expose it for token estimates.
+    fn system_prompt(&self) -> Option<&str> {
+        None
+    }
+
     /// Requests the next reply for the session's transcript.
     fn stream(&self, session: &Session) -> io::Result<Vec<StreamEvent>>;
 }
@@ -33,9 +38,13 @@ pub struct ClientProvider {
     pub params: serde_json::Map<String, Value>,
 }
 impl Provider for ClientProvider {
+    fn system_prompt(&self) -> Option<&str> {
+        Some(&self.system_prompt)
+    }
+
     /// Streams events for a request.
     fn stream(&self, session: &Session) -> io::Result<Vec<StreamEvent>> {
-        let messages = messages(session);
+        let messages = messages(&session.events);
         self.client
             .stream(request(self, messages))
             .map_err(io::Error::other)
@@ -43,10 +52,9 @@ impl Provider for ClientProvider {
     }
 }
 
-/// Performs the messages operation.
-pub(crate) fn messages(session: &Session) -> Vec<crate::client::Message> {
-    session
-        .events
+/// Render the same transcript events for requests and input estimates.
+fn messages(events: &[Event]) -> Vec<crate::client::Message> {
+    events
         .iter()
         .filter_map(|event| match &event.kind {
             EventKind::Message { role, content } => Some(crate::client::Message {

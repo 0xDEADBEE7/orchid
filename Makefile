@@ -12,7 +12,7 @@ help:
 	@echo "  make test    - Run tests"
 	@echo "  make lint    - Run clippy and fmt check"
 	@echo "  make check   - lint + test"
-	@echo "  make metrics - Run LoC, file-size, and assay metrics"
+	@echo "  make metrics - Report Rust line counts, file sizes and Topo complexity"
 	@echo "  make prompts - Regenerate the orchestrator prompt from docs/orchestrator/"
 
 build:
