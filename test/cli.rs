@@ -558,6 +558,7 @@ fn send_treats_control_flags_after_the_separator_as_messages() {
         "--config",
         "--config=literal",
         "--id",
+        "--timeout",
     ] {
         let created = command(&["create", "--connection", "echo"]);
         let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
@@ -642,6 +643,7 @@ fn invalid_options_do_not_change_session_metadata() {
         &["set", id, "--label", "new", "--working-dir"],
         &["set", id, "--label", "new", "--working-dir", file],
         &["send", "--id", id, "--id", id, "--no-run", "hi"],
+        &["send", "--id", id, "--no-run", "--timeout", "5", "hello"],
     ] {
         let output = run(binary, root, args);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");

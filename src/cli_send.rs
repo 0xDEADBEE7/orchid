@@ -21,6 +21,10 @@ pub fn send(store: &Store, settings: &Settings, args: &[String]) -> io::Result<S
     }
     let no_run = flags.iter().any(|arg| arg == "--no-run");
     let id = checked_value(flags, "--id")?.ok_or_else(|| invalid("send requires --id"))?;
+    let known = |s: &str| matches!(s, "--id" | "--no-run") || s.starts_with("--id=");
+    if let Some(flag) = flags.iter().find(|s| s.starts_with('-') && !known(s)) {
+        return Err(invalid(&format!("send: unknown flag {flag}")));
+    }
     let messages = positional(args, "--id");
     let message = messages
         .first()

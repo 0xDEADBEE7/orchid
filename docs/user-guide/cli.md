@@ -28,8 +28,8 @@ flag's value: write `--label=-h` for a label of `-h`.
 
 Notes:
 
-- A message starting with `-` must follow `--`. This also works for control
-  flags such as `orchid send --id ID -- --no-run`, which sends the literal
+- `send` rejects unknown flags before `--`. Put messages starting with `-`
+  after `--`. For example, `orchid send --id ID -- --no-run` sends the literal
   message `--no-run` and starts a worker.
 - Supply each value-taking option on session commands only once, either as
   `--name VALUE` or `--name=VALUE`. Use the second form for values starting
