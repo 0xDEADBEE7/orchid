@@ -41,27 +41,43 @@ def main():
     print("Version:", version.stdout.strip() or "not reported by this build", flush=True)
     print("Model:", connection["model"], flush=True)
     print("Evidence:", root, flush=True)
+    run_session(binary, root, args.timeout)
+
+
+def run_session(binary, root, timeout):
+    """Check a complete turn and stop the worker if it times out."""
 
     def command(*parts):
-        result = subprocess.run([binary, "--config", str(root), *parts], capture_output=True, text=True, timeout=60)
-        if result.returncode:
-            raise RuntimeError(result.stderr.strip())
+        result = subprocess.run(
+            [binary, "--config", str(root), *parts], capture_output=True, text=True, timeout=60
+        )
+        # await reports failed turns (1) and timeouts (2) on stdout.
+        status_exit = parts[0] == "await" and result.returncode in (1, 2)
+        if result.returncode and not (status_exit and result.stdout.strip()):
+            raise RuntimeError(result.stderr.strip() or f"{parts[0]} exited with code {result.returncode}")
         return json.loads(result.stdout)
 
     session_id = command("create", "--label", "astra-smoke")["id"]
     print("Session:", session_id, flush=True)
     expected = "ORCHID_ASTRA_SMOKE_PASS"
     command("send", "--id", session_id, "Reply with exactly: " + expected)
-    status = command("await", session_id, "--timeout", str(min(args.timeout, 50)))["sessions"][0]["status"]
+    try:
+        session = command("await", session_id, "--timeout", str(min(timeout, 50)))["sessions"][0]
+    except subprocess.TimeoutExpired:
+        command("stop", session_id)
+        raise
+    status = session["status"]
     if status == "running":
         command("stop", session_id)
-        raise RuntimeError("smoke test timed out; test worker stopped")
+        raise RuntimeError("smoke test timed out. Test worker stopped.")
+    if status != "idle":
+        raise RuntimeError(f"session {status}: {session.get('reason') or 'no reason reported'}")
     events = command("get", session_id)["events"]
     failures = [event.get("message", event.get("reason")) for event in events if event.get("type") in ("failure", "termination")]
     if failures:
         raise RuntimeError(str(failures))
     actual = command("get", session_id, "--last-message").get("last_message")
-    if status != "idle" or actual != expected:
+    if actual != expected:
         raise RuntimeError(f"status={status}, response={actual!r}")
     print("PASS:", actual, flush=True)
 
