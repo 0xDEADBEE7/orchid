@@ -101,6 +101,44 @@ pub fn error_kind(error: &Value) -> ClientErrorKind {
     }
 }
 
+/// Read a provider's JSON events until `[DONE]` or a response-level completion
+/// reported by `on_event`. Callers keep pending text and tools local until then.
+pub(super) fn read_sse(
+    label: &str,
+    reader: impl io::BufRead,
+    mut on_event: impl FnMut(&Value) -> Result<bool, ClientError>,
+) -> Result<(), ClientError> {
+    for line in reader.lines() {
+        let line = line.map_err(|error| {
+            ClientError::new(
+                ClientErrorKind::Transport,
+                format!("{label} stream read failed: {error}"),
+            )
+        })?;
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            return Ok(());
+        }
+        let value = serde_json::from_str(data).map_err(|error| {
+            let kind = if error.is_eof() {
+                ClientErrorKind::Transport
+            } else {
+                ClientErrorKind::Protocol
+            };
+            ClientError::new(kind, format!("invalid {label} stream event: {error}"))
+        })?;
+        if on_event(&value)? {
+            return Ok(());
+        }
+    }
+    Err(ClientError::new(
+        ClientErrorKind::Transport,
+        format!("{label} stream ended before completion"),
+    ))
+}
+
 /// Normalizes a tool call's arguments as the provider sent them. An object is
 /// used as is; a string is parsed, unwrapping up to two more layers of string
 /// encoding to reach an object. Anything else is kept as parsed once, or as the

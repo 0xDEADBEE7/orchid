@@ -250,8 +250,7 @@ fn stop_on_idle_session_is_a_no_op_and_working_dirs_are_absolute() {
     assert_eq!(get(&id)["events"].as_array().unwrap().len(), 0);
 }
 
-#[test]
-fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
+fn serve_chat(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -259,7 +258,6 @@ fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = [0u8; 65536];
         let read = stream.read(&mut request).unwrap();
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n";
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -267,11 +265,40 @@ fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
         stream.write_all(reply.as_bytes()).unwrap();
         String::from_utf8_lossy(&request[..read]).into_owned()
     });
+    (format!("http://127.0.0.1:{port}/v1"), server)
+}
+
+#[test]
+fn auth_test_requires_a_nonblank_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    orchid::config::init(root).unwrap();
+    let (base, server) =
+        serve_chat("data: {\"choices\":[{\"delta\":{\"content\":\"  \"}}]}\n\ndata: [DONE]\n\n");
+    let config = serde_json::json!({"interface":"openai", "base_url":base, "model":"m"});
+    fs::write(root.join("connections/local.json"), config.to_string()).unwrap();
+    let output = run(
+        env!("CARGO_BIN_EXE_orchid"),
+        root,
+        &["auth", "test", "local"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("connection local: provider returned no text"),
+        "{error}"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
+    let (base, server) =
+        serve_chat("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     orchid::config::init(root).unwrap();
     let binary = env!("CARGO_BIN_EXE_orchid");
-    let base = format!("http://127.0.0.1:{port}/v1");
     let added = run(
         binary,
         root,

@@ -285,6 +285,42 @@ fn stored_event_lines_round_trip_including_retired_types() {
 }
 
 #[test]
+fn finishing_after_a_failed_drain_keeps_each_queued_event_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path()).unwrap();
+    let session = Session::new(None, None, None);
+    let id = session.metadata.id.clone();
+    store.create(&session).unwrap();
+    let message = |text: &str| Session::message("user", text.into());
+    let mut worker = store.deliver(&id, message("first"), true).unwrap().unwrap();
+    let queue = || {
+        let event = message("same text");
+        let event_id = event.event_id.clone();
+        assert!(store.deliver(&id, event, true).unwrap().is_none());
+        event_id
+    };
+    let first = queue();
+    let tmp = dir
+        .path()
+        .join("sessions")
+        .join(&id)
+        .join("metadata.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(store.drain(&mut worker).is_err());
+    std::fs::remove_dir(&tmp).unwrap();
+
+    worker.append(orchid::Event::new(orchid::EventKind::Failure {
+        message: "save failed".into(),
+    }));
+    let second = queue();
+    assert!(!store.finish(&mut worker, orchid::Status::Failed).unwrap());
+    let saved = store.load(&id).unwrap();
+    assert_eq!(saved.events.len(), 4);
+    assert_eq!(saved.events[1].event_id, first);
+    assert_eq!(saved.events[3].event_id, second);
+}
+
+#[test]
 fn a_queued_run_request_continues_a_turn_but_never_a_failed_one() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path()).unwrap();

@@ -275,6 +275,74 @@ fn openai_chat_sse_maps_text_usage_tool_call_and_done() {
     assert_eq!(events.last(), Some(&ClientEvent::Done));
 }
 
+#[test]
+fn chat_rejects_an_unfinished_reply_and_ignores_calls_after_done() {
+    use orchid::client::openai_chat::parse_sse;
+    let text = json!({"choices":[{"delta":{"content":"half"}}]});
+    let call = chat_call(json!({"cmd":"pwd"}));
+    let partial = format!("data: {text}\n\ndata: {call}\n\n");
+    assert!(parse_sse(&partial).unwrap_err().retryable());
+    let complete = format!("{partial}data: [DONE]\n\ndata: {call}\n\n");
+    let events = parse_sse(&complete).unwrap();
+    assert!(
+        matches!(&events[..], [ClientEvent::TextDelta(_), ClientEvent::ToolCall(call), ClientEvent::Done] if call.name == "bash")
+    );
+    assert_eq!(
+        parse_sse(&format!("data: [DONE]\n\n{partial}")).unwrap(),
+        [ClientEvent::Done]
+    );
+}
+
+#[test]
+fn chat_rejects_truncated_choices_even_with_a_done_marker() {
+    let call = chat_call(json!({"cmd":"pwd"}));
+    for reason in ["length", "content_filter"] {
+        let end = json!({"choices":[{"delta":{},"finish_reason":reason}]});
+        let body = format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+        let error = orchid::client::openai_chat::parse_sse(&body).unwrap_err();
+        assert!(!error.retryable());
+        assert!(error.to_string().contains(reason));
+    }
+}
+
+#[test]
+fn codex_waits_for_response_completion_after_a_text_part() {
+    let text = json!({"type":"response.output_text.delta","delta":"half"});
+    let part = json!({"type":"response.output_text.done","text":"half"});
+    let partial = format!("data: {text}\n\ndata: {part}\n\n");
+    let send = |body: &str| stream_via("codex", body, request("", vec![])).0;
+    assert!(send(&partial).unwrap_err().retryable());
+
+    let completed = json!({"type":"response.completed"});
+    let body = format!("{partial}data: {completed}\n\ndata: [DONE]\n\n");
+    assert_eq!(
+        send(&body).unwrap(),
+        [ClientEvent::TextDelta("half".into()), ClientEvent::Done]
+    );
+
+    let call = codex_call(json!({"cmd":"pwd"}));
+    for last in [
+        json!({"type":"response.incomplete","response":{"status":"incomplete"}}),
+        json!({"type":"response.completed","response":{"status":"incomplete"}}),
+        json!({"type":"response.failed"}),
+        json!({"error":{"message":"request rejected"}}),
+    ] {
+        let body = format!("{partial}data: {call}\n\ndata: {last}\n\ndata: [DONE]\n\n");
+        assert!(!send(&body).unwrap_err().retryable(), "{last}");
+    }
+}
+
+#[test]
+fn both_clients_reject_broken_events_and_retry_interrupted_json() {
+    for interface in ["openai", "codex"] {
+        let send = |body: &str| stream_via(interface, body, request("", vec![])).0;
+        assert!(send("data: {").unwrap_err().retryable());
+        assert!(!send("data: {bad}\n\ndata: [DONE]\n\n")
+            .unwrap_err()
+            .retryable());
+    }
+}
+
 struct CapturingClient(Arc<Mutex<Vec<ClientRequest>>>);
 
 impl Client for CapturingClient {

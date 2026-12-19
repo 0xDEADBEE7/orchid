@@ -25,12 +25,24 @@ pub fn run_with_progress<F, I>(
     settings: &Settings,
     session: &mut Session,
     mut progress: F,
-    mut inbox: I,
+    inbox: I,
 ) -> io::Result<String>
 where
     F: FnMut(&Session) -> Option<String>,
     I: FnMut(&mut Session) -> io::Result<()>,
 {
+    try_run_with_progress(provider, settings, session, |s| Ok(progress(s)), inbox)
+}
+
+/// Like `run_with_progress`, but a failed save stops the turn immediately.
+/// Only a successful save may return a hook decision.
+pub(super) fn try_run_with_progress(
+    provider: &dyn Provider,
+    settings: &Settings,
+    session: &mut Session,
+    mut progress: impl FnMut(&Session) -> io::Result<Option<String>>,
+    mut inbox: impl FnMut(&mut Session) -> io::Result<()>,
+) -> io::Result<String> {
     loop {
         inbox(session)?;
         enforce_token_limit(session, settings.agent.max_tokens)?;
@@ -50,20 +62,20 @@ where
             session.append(Session::message("assistant", answer.clone()));
             check(progress(session))?;
         }
-        if calls.is_empty() {
-            return if answer.is_empty() {
-                Err(io::Error::other("provider returned no text"))
-            } else {
-                Ok(answer)
-            };
+        if !calls.is_empty() {
+            dispatch::try_execute(settings, session, calls, &mut progress)?;
+            continue;
         }
-        dispatch::execute(settings, session, calls, &mut progress)?;
+        if answer.is_empty() {
+            return Err(io::Error::other("provider returned no text"));
+        }
+        return Ok(answer);
     }
 }
 
-/// Turns a hook block (exit 2) into an error that ends the turn.
-pub(super) fn check(blocked: Option<String>) -> io::Result<()> {
-    match blocked {
+/// Propagates persistence errors and turns a hook block into a termination.
+pub(super) fn check(progress: io::Result<Option<String>>) -> io::Result<()> {
+    match progress? {
         Some(reason) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("blocked by hook: {reason}"),

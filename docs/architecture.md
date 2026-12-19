@@ -26,6 +26,10 @@ its own process group. The worker loops:
    result (capped at 50K characters);
 4. repeat until a reply has no tool calls.
 
+If a progress save fails, the worker stops before running another tool or
+requesting another reply. If it can save the failure, it closes any pending
+tool call with an error and fires `on-event` for the newly persisted events.
+
 At the end of a turn the worker atomically either picks up queued messages and
 runs another turn, or marks the session idle; then `on-turn-end` fires. Errors
 become a `failure` (or `termination`) event with the reason in

@@ -106,6 +106,90 @@ fn fs_edit_applies_structured_edits() {
 }
 
 #[test]
+fn fs_edit_never_treats_invalid_utf8_as_a_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = with_tools(dir.path(), &["fs_edit"]);
+    let path = dir.path().join("file");
+    let bytes = b"A\xffB";
+    std::fs::write(&path, bytes).unwrap();
+    let edits = serde_json::json!([{"old_string":"","new_string":"prefix"}]);
+
+    let error = edit(&settings, "file", &edits).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn fs_edit_rejects_invalid_fields_without_publishing_earlier_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = with_tools(dir.path(), &["fs_edit"]);
+    let path = dir.path().join("file");
+    std::fs::write(&path, "one two").unwrap();
+
+    for (field, invalid) in [
+        ("old_string", serde_json::json!({"new_string":"x"})),
+        (
+            "old_string",
+            serde_json::json!({"old_string":null,"new_string":"x"}),
+        ),
+        ("new_string", serde_json::json!({"old_string":"two"})),
+        (
+            "new_string",
+            serde_json::json!({"old_string":"two","new_string":false}),
+        ),
+        (
+            "replace_all",
+            serde_json::json!({"old_string":"two","new_string":"x","replace_all":"false"}),
+        ),
+    ] {
+        let edits = serde_json::json!([{"old_string":"one","new_string":"1"}, invalid]);
+        let error = edit(&settings, "file", &edits).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("edit[1]"), "{error}");
+        assert!(error.to_string().contains(field), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one two");
+    }
+
+    let deletion = serde_json::json!([{"old_string":"two","new_string":""}]);
+    edit(&settings, "file", &deletion).unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "one ");
+}
+
+#[test]
+fn fs_edit_empty_pattern_prepends_once_even_with_replace_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = with_tools(dir.path(), &["fs_edit"]);
+    let path = dir.path().join("file");
+    std::fs::write(&path, "body").unwrap();
+    let edits = serde_json::json!([{"old_string":"","new_string":"pre"}]);
+    edit(&settings, "file", &edits).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "prebody");
+
+    let edits = serde_json::json!([{"old_string":"","new_string":"A","replace_all":true}]);
+    edit(&settings, "file", &edits).unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "Aprebody");
+}
+
+#[test]
+fn fs_edit_creates_a_missing_file_after_all_edits_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = with_tools(dir.path(), &["fs_edit"]);
+    let path = dir.path().join("file");
+    let mut edits = serde_json::json!([
+        {"old_string":"","new_string":"aβc"},
+        {"old_string":"missing","new_string":"B"}
+    ]);
+    let error = edit(&settings, "file", &edits).unwrap_err();
+    assert!(error.to_string().contains("edit[1]"));
+    assert!(error.to_string().contains("pattern not found"));
+    assert!(!path.exists());
+
+    edits[1]["old_string"] = "β".into();
+    edit(&settings, "file", &edits).unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "aBc");
+}
+
+#[test]
 fn fs_edit_refuses_the_configuration_roots_ca_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("config");
@@ -149,12 +233,17 @@ fn fs_edit_reports_ambiguous_batch_edit_index() {
         &settings,
         "file",
         &serde_json::json!([
-            {"old_string":"missing","new_string":"x"},
+            {"old_string":"","new_string":"prefix"},
             {"old_string":"same","new_string":"new"}
         ]),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("edit[0]"));
+    assert!(error.to_string().contains("edit[1]"));
+    assert!(error.to_string().contains("multiple locations"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("file")).unwrap(),
+        "same same"
+    );
 }
 
 #[test]

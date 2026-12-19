@@ -68,5 +68,8 @@ pub(super) fn test(settings: &Settings, name: &str) -> io::Result<String> {
             _ => None,
         })
         .collect();
+    if reply.trim().is_empty() {
+        return Err(context(&"provider returned no text"));
+    }
     Ok(json!({"name": name, "ok": true, "reply": reply}).to_string())
 }

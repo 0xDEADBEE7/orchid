@@ -75,45 +75,49 @@ pub fn edit_from(settings: &Settings, path: &str, edits: &Value, base: &Path) ->
     if edits.is_empty() {
         return Err(invalid("fs_edit edits must not be empty"));
     }
-    let content = edits.iter().enumerate().try_fold(
-        fs::read_to_string(&path).unwrap_or_default(),
-        |content, (index, edit)| {
-            apply_edit(content, edit)
-                .map_err(|error| invalid(&format!("fs_edit edit[{index}] failed: {error}")))
-        },
-    )?;
+    let mut content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    for (index, edit) in edits.iter().enumerate() {
+        apply_edit(&mut content, edit)
+            .map_err(|error| invalid(&format!("fs_edit edit[{index}] failed: {error}")))?;
+    }
     fs::write(&path, content)?;
     Ok(serde_json::json!({"path": path, "edits_applied": edits.len()}))
 }
 
 /// Applies one text edit.
-fn apply_edit(content: String, edit: &Value) -> io::Result<String> {
-    let old = edit
-        .get("old_string")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let new = edit
-        .get("new_string")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let replace_all = edit
-        .get("replace_all")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let count = content.matches(old).count();
-    if count == 0 && !old.is_empty() {
-        return Err(invalid("edit pattern not found"));
+fn apply_edit(content: &mut String, edit: &Value) -> io::Result<()> {
+    let string = |field: &str| {
+        edit[field]
+            .as_str()
+            .ok_or_else(|| invalid(&format!("{field} must be a string")))
+    };
+    let old = string("old_string")?;
+    let new = string("new_string")?;
+    let replace_all = match edit.get("replace_all") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid("replace_all must be a boolean")),
+    };
+    if old.is_empty() {
+        content.insert_str(0, new);
+        return Ok(());
     }
-    if count > 1 && !replace_all {
+    let mut matches = content.match_indices(old);
+    let (start, _) = matches
+        .next()
+        .ok_or_else(|| invalid("edit pattern not found"))?;
+    if replace_all {
+        *content = content.replace(old, new);
+    } else if matches.next().is_some() {
         return Err(invalid("edit matches multiple locations"));
-    }
-    Ok(if old.is_empty() {
-        new.to_string()
-    } else if replace_all {
-        content.replace(old, new)
     } else {
-        content.replacen(old, new, 1)
-    })
+        content.replace_range(start..start + old.len(), new);
+    }
+    Ok(())
 }
 
 /// Runs a shell command in a working directory.

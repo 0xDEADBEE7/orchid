@@ -3,7 +3,7 @@
 use super::{append_serialized, process_alive, read_jsonl, SessionLock, Store};
 use crate::model::{Event, Session, Status};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::PathBuf};
+use std::{collections::HashSet, fs, io, path::PathBuf};
 
 /// A queued event, and whether its sender asked for a turn (`send` without
 /// `--no-run`); messages queued with `--no-run` are delivered as context only.
@@ -24,10 +24,7 @@ impl Store {
             append_serialized(&self.queue(id), &[Queued { run, event }])?;
             return Ok(None);
         }
-        let earlier = self.queued(id)?;
-        earlier
-            .into_iter()
-            .for_each(|queued| session.append(queued.event));
+        append_queued(&mut session, self.queued(id)?);
         session.append(event);
         if run {
             session.metadata.status = Status::Running;
@@ -58,12 +55,8 @@ impl Store {
         let _lock = SessionLock::acquire(&self.path(&id))?;
         let queued = self.queued(&id)?;
         let delivered = !queued.is_empty();
-        let mut again = false;
-        for item in queued {
-            again |= item.run;
-            session.append(item.event);
-        }
-        let again = again && finish == Some(Status::Idle);
+        let requested = append_queued(session, queued);
+        let again = requested && finish == Some(Status::Idle);
         if let Some(status) = finish.filter(|_| !again) {
             session.metadata.status = status;
             session.metadata.pid = None;
@@ -91,4 +84,20 @@ impl Store {
     fn queue(&self, id: &str) -> PathBuf {
         self.path(id).join("queue.jsonl")
     }
+}
+
+/// A failed drain can leave events in memory and in the queue file. On
+/// recovery, append only new events and report whether any request a turn.
+fn append_queued(session: &mut Session, mut queued: Vec<Queued>) -> bool {
+    if queued.is_empty() {
+        return false;
+    }
+    let seen: HashSet<_> = session.events.iter().map(|event| &event.event_id).collect();
+    queued.retain(|item| !seen.contains(&item.event.event_id));
+    let mut requested = false;
+    for item in queued {
+        requested |= item.run;
+        session.append(item.event);
+    }
+    requested
 }

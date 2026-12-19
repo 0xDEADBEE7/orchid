@@ -68,6 +68,12 @@ orchid auth add work --base-url https://gateway.example.com/v1 --model claude-so
 Request parameters (e.g. `"temperature"`, `"reasoning_effort"`) go in the
 connection's `"params"` and are merged into every request body.
 
+Orchid waits for `[DONE]` in Chat Completions streams. Codex accepts
+`response.completed` or `[DONE]`. If the connection closes early, Orchid
+discards the partial reply and retries the request without running its tools.
+An explicit truncation or content filter stops the turn. A connection test
+also requires a nonblank text reply.
+
 Tool-call arguments may arrive as a JSON string (the standard), as an object,
 or JSON-encoded twice, as some gateways send them. Each becomes the same object
 in the session and in hooks, and is sent back to the provider in the standard

@@ -43,10 +43,7 @@ impl Client for OpenAiChatClient {
         if !response.status().is_success() {
             return Err(super::base::http_error("OpenAI", response));
         }
-        let text = response
-            .text()
-            .map_err(|error| ClientError::new(ClientErrorKind::Transport, error.to_string()))?;
-        parse_sse(&text)
+        read_stream(std::io::BufReader::new(response))
     }
 }
 
@@ -107,23 +104,71 @@ struct PendingCall {
     object: Option<Value>,
 }
 
+impl PendingCall {
+    /// Accumulate one chunk without trying to parse unfinished argument strings.
+    fn push(&mut self, chunk: &Value) {
+        if let Some(id) = chunk.get("id").and_then(Value::as_str) {
+            self.id.push_str(id);
+        }
+        if let Some(name) = chunk.pointer("/function/name").and_then(Value::as_str) {
+            self.name.push_str(name);
+        }
+        match chunk.pointer("/function/arguments") {
+            Some(Value::String(args)) => self.arguments.push_str(args),
+            Some(object @ Value::Object(_)) => self.object = Some(object.clone()),
+            _ => {}
+        }
+    }
+
+    /// Emit one complete tool call.
+    fn into_event(self) -> ClientEvent {
+        // Normalized once complete: fragments are not valid JSON on their own.
+        // Streamed fragments win; an object (some gateways send `{}` as a
+        // placeholder before streaming) counts only when none arrived.
+        let arguments = match self.object {
+            Some(object) if self.arguments.trim().is_empty() => object,
+            _ => Value::String(self.arguments),
+        };
+        ClientEvent::ToolCall(ToolCall {
+            call_id: self.id,
+            name: self.name,
+            input: super::base::tool_arguments(arguments),
+        })
+    }
+}
+
+/// Emit text in wire order and accumulate calls by their stream index.
+fn record_delta(
+    delta: &Value,
+    events: &mut Vec<ClientEvent>,
+    calls: &mut BTreeMap<u64, PendingCall>,
+) {
+    if let Some(content) = delta.get("content").and_then(Value::as_str) {
+        events.push(ClientEvent::TextDelta(content.into()));
+    }
+    if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+        events.push(ClientEvent::ReasoningDelta(reasoning.into()));
+    }
+    let Some(chunks) = delta.get("tool_calls").and_then(Value::as_array) else {
+        return;
+    };
+    for chunk in chunks {
+        let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
+        calls.entry(index).or_default().push(chunk);
+    }
+}
+
 /// Parses server-sent events into client events.
 pub fn parse_sse(input: &str) -> Result<Vec<ClientEvent>, ClientError> {
+    read_stream(input.as_bytes())
+}
+
+/// Chat sends usage after the final choice. Wait for the stream terminator
+/// before releasing any text or assembled calls to the worker.
+fn read_stream(reader: impl std::io::BufRead) -> Result<Vec<ClientEvent>, ClientError> {
     let mut events = Vec::new();
-    let mut calls: BTreeMap<u64, PendingCall> = BTreeMap::new();
-    for line in input.lines() {
-        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-            continue;
-        };
-        if data == "[DONE]" {
-            continue;
-        }
-        let value: Value = serde_json::from_str(data).map_err(|error| {
-            ClientError::new(
-                ClientErrorKind::Protocol,
-                format!("invalid OpenAI stream event: {error}"),
-            )
-        })?;
+    let mut calls = BTreeMap::new();
+    super::base::read_sse("OpenAI", reader, |value| {
         // Some gateways report failures inside a 200 stream.
         if let Some(error) = value.get("error").filter(|error| error.is_object()) {
             let message = error["message"].as_str().unwrap_or("no message");
@@ -140,47 +185,19 @@ pub fn parse_sse(input: &str) -> Result<Vec<ClientEvent>, ClientError> {
                 cached_input: u32_value(usage.pointer("/prompt_tokens_details/cached_tokens")),
             }));
         }
-        let Some(delta) = value.pointer("/choices/0/delta") else {
-            continue;
-        };
-        if let Some(content) = delta.get("content").and_then(Value::as_str) {
-            events.push(ClientEvent::TextDelta(content.into()));
+        let choice = &value["choices"][0];
+        if let Some(reason @ ("length" | "content_filter")) = choice["finish_reason"].as_str() {
+            return Err(ClientError::new(
+                ClientErrorKind::Protocol,
+                format!("OpenAI response incomplete: {reason}"),
+            ));
         }
-        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
-            events.push(ClientEvent::ReasoningDelta(reasoning.into()));
+        if let Some(delta) = choice.get("delta") {
+            record_delta(delta, &mut events, &mut calls);
         }
-        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for chunk in tool_calls {
-                let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
-                let call = calls.entry(index).or_default();
-                if let Some(id) = chunk.get("id").and_then(Value::as_str) {
-                    call.id.push_str(id);
-                }
-                if let Some(name) = chunk.pointer("/function/name").and_then(Value::as_str) {
-                    call.name.push_str(name);
-                }
-                match chunk.pointer("/function/arguments") {
-                    Some(Value::String(args)) => call.arguments.push_str(args),
-                    Some(object @ Value::Object(_)) => call.object = Some(object.clone()),
-                    _ => {}
-                }
-            }
-        }
-    }
-    for (_, call) in calls {
-        // Normalized once complete: fragments are not valid JSON on their own.
-        // Streamed fragments win; an object (some gateways send `{}` as a
-        // placeholder before streaming) counts only when none arrived.
-        let arguments = match call.object {
-            Some(object) if call.arguments.trim().is_empty() => object,
-            _ => Value::String(call.arguments),
-        };
-        events.push(ClientEvent::ToolCall(ToolCall {
-            call_id: call.id,
-            name: call.name,
-            input: super::base::tool_arguments(arguments),
-        }));
-    }
+        Ok(false)
+    })?;
+    events.extend(calls.into_values().map(PendingCall::into_event));
     events.push(ClientEvent::Done);
     Ok(events)
 }

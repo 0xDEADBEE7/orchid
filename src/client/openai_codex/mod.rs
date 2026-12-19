@@ -14,44 +14,35 @@ pub struct CodexClient {
     connection: ResolvedConnection,
 }
 
-/// Reads SSE lines until the server closes the stream. Blank lines and `:`
-/// keepalives are skipped; an in-stream failure ends the read with its error.
+/// A finished text part or function call can still belong to a failed response.
 fn read_stream(reader: impl BufRead) -> Result<Vec<ClientEvent>, ClientError> {
     let mut events = Vec::new();
-    for line in reader.lines() {
-        let line = line.map_err(|error| {
-            ClientError::new(
-                ClientErrorKind::Transport,
-                format!("Codex stream read failed: {error}"),
-            )
-        })?;
-        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-            continue;
-        };
-        let value = serde_json::from_str(data).unwrap_or_default();
-        if let Some(error) = stream_failure(&value) {
-            return Err(error);
-        }
-        events.extend(parse_payload(data));
-    }
-    if events.contains(&ClientEvent::Done) {
-        return Ok(events);
-    }
-    // The connection closed without a completion or failure event.
-    let message = "Codex stream ended before completion";
-    Err(ClientError::new(ClientErrorKind::Transport, message))
+    super::base::read_sse("Codex", reader, |value| record_event(value, &mut events))?;
+    events.push(ClientEvent::Done);
+    Ok(events)
 }
 
-/// Classifies an in-stream failure (`error` or `response.failed`) by its code, so
-/// overload and server errors are retried but e.g. context-length errors are not.
+/// Keep retryable server failures distinct from incomplete model output.
 fn stream_failure(value: &serde_json::Value) -> Option<ClientError> {
-    let error = match value["type"].as_str()? {
-        "error" => value
+    let status = value["response"]["status"].as_str();
+    let error = match (value["type"].as_str(), status) {
+        (Some("error"), _) => value
             .get("error")
             .filter(|e| e.is_object())
             .unwrap_or(value),
-        "response.failed" => value.pointer("/response/error")?,
-        _ => return None,
+        (Some("response.failed"), _) | (_, Some("failed")) => &value["response"]["error"],
+        (Some("response.incomplete" | "response.cancelled"), _)
+        | (_, Some("incomplete" | "cancelled")) => {
+            let reason = value["response"]["incomplete_details"]["reason"]
+                .as_str()
+                .unwrap_or("unknown reason");
+            return Some(ClientError::new(
+                ClientErrorKind::Protocol,
+                format!("Codex response incomplete: {reason}"),
+            ));
+        }
+        // Some compatible gateways send the error envelope without a type.
+        _ => value.get("error").filter(|error| error.is_object())?,
     };
     let code = error["code"].as_str().unwrap_or("unknown");
     let message = error["message"].as_str().unwrap_or("no message");
@@ -152,45 +143,38 @@ fn merge_params(body: &mut serde_json::Value, params: serde_json::Map<String, se
     }
 }
 
-/// Parses server-sent events into client events.
+/// Decode an extracted JSON payload or a complete SSE stream. The live client
+/// uses `read_stream` directly to retain errors and retry information.
 pub fn parse_sse(input: &str) -> Vec<ClientEvent> {
-    payloads(input)
-        .into_iter()
-        .flat_map(parse_payload)
-        .collect()
-}
-
-/// Performs the payloads operation.
-fn payloads(input: &str) -> Vec<&str> {
-    if input.trim_start().starts_with('{') {
-        vec![input.trim()]
-    } else {
-        input
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:").map(str::trim))
-            .collect()
+    if !input.trim_start().starts_with('{') {
+        return read_stream(input.as_bytes()).unwrap_or_default();
     }
-}
-
-/// Performs the parse payload operation.
-fn parse_payload(line: &str) -> Vec<ClientEvent> {
-    if line == "[DONE]" {
-        return vec![ClientEvent::Done];
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+    let Ok(value) = serde_json::from_str(input) else {
         return Vec::new();
     };
-    let mut events = text_events(&value);
-    if let Some(usage) = completed_usage(&value) {
-        events.push(ClientEvent::Usage(usage));
-    }
-    if value["type"] == "response.completed" || value["type"] == "response.output_text.done" {
+    let mut events = Vec::new();
+    if let Ok(true) = record_event(&value, &mut events) {
         events.push(ClientEvent::Done);
     }
-    if let Some(call) = tool_call(&value) {
+    events
+}
+
+/// Decode one event and report whether it completes the whole response.
+fn record_event(
+    value: &serde_json::Value,
+    events: &mut Vec<ClientEvent>,
+) -> Result<bool, ClientError> {
+    if let Some(error) = stream_failure(value) {
+        return Err(error);
+    }
+    events.extend(text_events(value));
+    if let Some(usage) = completed_usage(value) {
+        events.push(ClientEvent::Usage(usage));
+    }
+    if let Some(call) = tool_call(value) {
         events.push(ClientEvent::ToolCall(call));
     }
-    events
+    Ok(value["type"] == "response.completed")
 }
 
 /// The Responses stream reports final authoritative usage on `response.completed`
