@@ -181,26 +181,92 @@ fn token_limit_counts_the_tool_result_before_the_follow_up_request() {
     ));
 }
 
+struct Measured<'a>(&'a str, u32);
+impl Provider for Measured<'_> {
+    fn system_prompt(&self) -> Option<&str> {
+        Some(self.0)
+    }
+
+    fn stream(&self, _: &Session) -> io::Result<Vec<StreamEvent>> {
+        Ok(vec![
+            StreamEvent::Usage(orchid::model::Usage {
+                input: self.1,
+                ..Default::default()
+            }),
+            StreamEvent::Text("ok".into()),
+        ])
+    }
+}
+
 #[test]
 fn token_limit_adds_only_new_messages_to_the_reported_input() {
     let dir = tempfile::tempdir().unwrap();
     orchid::config::init(dir.path()).unwrap();
     let mut settings = Settings::load(dir.path()).unwrap();
-    settings.agent.max_tokens = Some(1000);
     let provider = Counted(AtomicUsize::new(0));
     let mut session = Session::new(None, None, None);
     session.append(Session::message("user", "old ".repeat(2000)));
-    session.metadata.token_estimate = 900;
-    session.metadata.token_usage.method = "provider_reported".into();
-    session.metadata.token_usage.marginal_input = 900;
-    session.metadata.token_usage.requests = 1;
-    session.append(Session::message("assistant", "ok".into()));
+    let measured = Measured(&settings.prompt().unwrap(), 900);
+    run(&measured, &settings, &mut session).unwrap();
+    settings.agent.max_tokens = Some(1000);
     assert!(run(&provider, &settings, &mut session.clone()).is_ok());
     session.append(Session::message("user", "new ".repeat(200)));
     let error = run(&provider, &settings, &mut session).unwrap_err();
     assert!(error.to_string().contains("token threshold exceeded"));
     assert_eq!(provider.0.load(Ordering::SeqCst), 1);
     assert_eq!(session.metadata.token_estimate, 900);
+}
+
+#[test]
+fn token_limit_rechecks_the_prompt_after_an_old_worker_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let store = orchid::Store::new(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    session.metadata.agent.max_tokens = Some(100);
+    let settings = Settings::load(dir.path()).unwrap().for_session(&session);
+    let id = session.metadata.id.clone();
+    store.create_with_prompt(&session, "short").unwrap();
+    store
+        .update_with_prompt(&id, &"x".repeat(8000), |_| {})
+        .unwrap();
+    run(&Measured("short", 20), &settings, &mut session).unwrap();
+    store.save(&session).unwrap();
+
+    let mut next = store.load(&id).unwrap();
+    let provider = Counted(AtomicUsize::new(0));
+    let error = run(&provider, &settings, &mut next).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(next.metadata.token_usage, session.metadata.token_usage);
+}
+
+#[test]
+fn a_shorter_prompt_can_fit_even_if_the_previous_input_exceeded_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    run(&Measured(&"x".repeat(8000), 2000), &settings, &mut session).unwrap();
+    settings.agent.max_tokens = Some(100);
+    run(&Measured("short", 20), &settings, &mut session).unwrap();
+    assert_eq!(session.metadata.token_usage.cumulative_input, 2020);
+    assert_eq!(session.metadata.token_estimate, 20);
+}
+
+#[test]
+fn legacy_usage_without_a_known_prompt_requires_a_fresh_estimate() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    settings.agent.max_tokens = Some(100);
+    let mut session = Session::new(None, None, None);
+    session.metadata.token_usage.method = "provider_reported".into();
+    session.metadata.token_usage.requests = 1;
+    session.metadata.token_usage.marginal_input = 20;
+    let error = run(&Measured(&"x".repeat(8000), 20), &settings, &mut session).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(session.metadata.token_usage.requests, 1);
 }
 
 #[test]

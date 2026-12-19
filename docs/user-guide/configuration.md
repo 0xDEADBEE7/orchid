@@ -33,12 +33,13 @@ For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
 - `tools`: tools the model is offered and allowed to run (`bash`, `fs_read`, `fs_edit`).
   File tools are confined to the session's working directory.
 - `max_tokens` sets the input-token cap checked before each request. Omit it
-  or set it to a negative number to disable the cap. Orchid starts with the
-  last input count reported by the provider and estimates the messages and
-  tool results added since then. Without a reported count, it estimates the
-  prompt and full message history. The estimate uses one token per four
-  bytes, so the provider's actual count may differ. Cumulative usage never
-  counts toward the cap.
+  or set it to a negative number to disable the cap. If the system prompt
+  matches the one used for the provider's last input count, Orchid adds an
+  estimate for new messages and tool results to that count. Otherwise it
+  estimates the current prompt and full message history. This includes older
+  sessions where the previous prompt is unknown. Orchid estimates one token
+  per four bytes, so the provider's actual count may differ. Cumulative usage
+  never counts toward the cap.
 - `hooks`: run for this agent's sessions after the global hooks in `config.json`.
   See [Hooks](hooks.md).
 

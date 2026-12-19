@@ -40,6 +40,9 @@ pub struct Metadata {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub token_estimate: u32,
+    /// Which system prompt the last completed input count includes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_prompt_hash: Option<String>,
     #[serde(default)]
     pub token_usage: TokenUsage,
     pub termination_reason: Option<String>,
@@ -218,6 +221,7 @@ impl Session {
                 status: Status::Idle,
                 pid: None,
                 token_estimate: 0,
+                token_prompt_hash: None,
                 token_usage: TokenUsage {
                     method: "local_tokenizer".into(),
                     ..TokenUsage::default()

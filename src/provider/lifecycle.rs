@@ -6,6 +6,7 @@ use crate::{
     model::{Event, Session, Usage},
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::io;
 
 /// Runs the requested operation.
@@ -43,17 +44,18 @@ pub(super) fn try_run_with_progress(
     mut progress: impl FnMut(&Session) -> io::Result<Option<String>>,
     mut inbox: impl FnMut(&mut Session) -> io::Result<()>,
 ) -> io::Result<String> {
+    // A worker keeps its own prompt even if the session changes on disk.
+    let prompt = match provider.system_prompt() {
+        Some(text) => text,
+        None => &settings.prompt()?,
+    };
+    let prompt_hash = format!("{:x}", Sha256::digest(prompt));
     loop {
         inbox(session)?;
-        enforce_token_limit(session, settings, provider)?;
+        enforce_token_limit(session, settings.agent.max_tokens, prompt, &prompt_hash)?;
         check(progress(session))?;
         let (answer, usage, calls) = collect(stream_with_retries(provider, settings, session)?);
-        let input = match usage.as_ref() {
-            Some(tokens) => tokens.input,
-            None => estimate_input(session, settings, provider)?,
-        };
-        session.metadata.token_estimate = input;
-        record_usage(session, usage, input);
+        record_usage(session, usage, prompt, &prompt_hash);
         check(progress(session))?;
         // A reply may carry text and tool calls together (e.g. a preamble before a
         // tool call). Keep the text, then run the calls; only a reply without calls
@@ -131,55 +133,37 @@ fn estimate_request_tokens(events: &[Event], system_prompt: &str) -> u32 {
         .min(u32::MAX as usize) as u32
 }
 
-/// Count the prompt actually sent, even if another command changed the agent
-/// on disk after the worker started.
-fn estimate_input(
-    session: &Session,
-    settings: &Settings,
-    provider: &dyn Provider,
-) -> io::Result<u32> {
-    let prompt = match provider.system_prompt() {
-        Some(text) => text,
-        None => &settings.prompt()?,
-    };
-    Ok(estimate_request_tokens(&session.events, prompt))
-}
-
-/// Events appended after the last provider measurement carry that request's
-/// count. Only those messages need adding to the measured context.
-fn pending_input(
-    session: &Session,
-    settings: &Settings,
-    provider: &dyn Provider,
-) -> io::Result<u64> {
+/// A provider count includes the old prompt. If that prompt changed or is
+/// unknown (older sessions), estimate the whole request once.
+fn pending_input(session: &Session, prompt: &str, prompt_hash: &str, limit: u64) -> u64 {
     let usage = &session.metadata.token_usage;
-    if usage.method == "provider_reported" && usage.requests > 0 {
+    let same_prompt = session.metadata.token_prompt_hash.as_deref() == Some(prompt_hash);
+    let previous = u64::from(session.metadata.token_estimate);
+    if previous > limit && (same_prompt || usage.requests == 0) {
+        return previous;
+    }
+    if same_prompt && usage.method == "provider_reported" && usage.requests > 0 {
+        // Events appended since the provider measurement carry its request count.
         let start = session
             .events
             .partition_point(|e| e.token_usage.requests < usage.requests);
         let added = estimate_request_tokens(&session.events[start..], "");
-        return Ok(u64::from(usage.marginal_input) + u64::from(added));
+        return u64::from(usage.marginal_input) + u64::from(added);
     }
-    estimate_input(session, settings, provider).map(u64::from)
+    u64::from(estimate_request_tokens(&session.events, prompt))
 }
 
 /// Guard the next request without changing the usage of the last completed one.
 fn enforce_token_limit(
     session: &mut Session,
-    settings: &Settings,
-    provider: &dyn Provider,
+    max_tokens: Option<i64>,
+    prompt: &str,
+    prompt_hash: &str,
 ) -> io::Result<()> {
-    let Some(limit) = settings
-        .agent
-        .max_tokens
-        .and_then(|n| u64::try_from(n).ok())
-    else {
+    let Some(limit) = max_tokens.and_then(|n| u64::try_from(n).ok()) else {
         return Ok(());
     };
-    let mut input = u64::from(session.metadata.token_estimate);
-    if input <= limit {
-        input = pending_input(session, settings, provider)?;
-    }
+    let input = pending_input(session, prompt, prompt_hash, limit);
     if input <= limit {
         return Ok(());
     }
@@ -187,20 +171,25 @@ fn enforce_token_limit(
     session.metadata.termination_reason = Some(reason.clone());
     Err(io::Error::other(reason))
 }
-/// Performs the record usage operation.
-fn record_usage(session: &mut Session, usage: Option<Usage>, estimate: u32) {
-    let (input, output, cached_input, method) = usage
-        .as_ref()
-        .map(|tokens| {
-            (
-                tokens.input,
-                tokens.output,
-                tokens.cached_input,
-                "provider_reported",
-            )
-        })
-        .unwrap_or((estimate, 0, 0, "local_tokenizer"));
-    // Provider usage is authoritative; the local estimate is only a fallback.
+
+/// Keep the measured input and its prompt together, including for uncapped agents.
+fn record_usage(session: &mut Session, usage: Option<Usage>, prompt: &str, prompt_hash: &str) {
+    let (input, output, cached_input, method) = match usage {
+        Some(tokens) => (
+            tokens.input,
+            tokens.output,
+            tokens.cached_input,
+            "provider_reported",
+        ),
+        None => (
+            estimate_request_tokens(&session.events, prompt),
+            0,
+            0,
+            "local_tokenizer",
+        ),
+    };
+    session.metadata.token_estimate = input;
+    session.metadata.token_prompt_hash = Some(prompt_hash.to_owned());
     let totals = &mut session.metadata.token_usage;
     totals.marginal_input = input;
     totals.cumulative_input = totals.cumulative_input.saturating_add(input.into());
