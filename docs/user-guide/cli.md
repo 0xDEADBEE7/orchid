@@ -4,6 +4,12 @@ Every command prints one JSON object on stdout. Errors print
 `{"error":"command_failed","message":"…"}` on stderr and exit 1. `--config DIR`
 (or `ORCHID_CONFIG`) selects the configuration root, default `~/.config/orchid`.
 
+`orchid COMMAND --help` (or `-h`, or `orchid help COMMAND`) prints that
+command's usage and does nothing else; `orchid help` lists all commands. The
+flag counts anywhere before a `--`, after which it is ordinary data, so
+`orchid send --id ID -- --help` sends the text `--help`. It also counts as a
+flag's value: write `--label=-h` for a label of `-h`.
+
 | Command | Does | Prints |
 |---|---|---|
 | `create [--agent A] [--connection C] [--label L] [--working-dir D] [--parent ID]` | New session from agent `A` (default `default`); `--parent` must be an existing session | `{id, status, agent}` |
@@ -17,6 +23,7 @@ Every command prints one JSON object on stdout. Errors print
 | `delete ID` | Moves the session to `archive/` | `{id, archived}` |
 | `agent` | Lists agents and whether they resolve | `{agents: [{name, prompt, connection, valid, error?}]}` |
 | `auth list\|add\|test\|login …` | Connections and logins, see [Providers](providers.md) | |
+| `help [COMMAND]` | Global help, or one command's | `{ok, help}` |
 | `--version` | Version and Codex compatibility | text |
 
 Notes:

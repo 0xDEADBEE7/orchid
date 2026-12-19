@@ -317,6 +317,111 @@ fn session_entries(root: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Runs a help request and returns its text, checking it succeeded as `{ok, help}`.
+fn help_text(binary: &str, root: &std::path::Path, args: &[&str]) -> String {
+    let output = run(binary, root, args);
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output["ok"], true, "{args:?}");
+    output["help"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn help_flags_print_command_help_without_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    orchid::config::init(root).unwrap();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let help = |args: &[&str]| help_text(binary, root, args);
+
+    let create = help(&["create", "--help"]);
+    assert!(create.starts_with("orchid create"), "{create}");
+    assert!(
+        create.contains("--agent") && create.contains("--parent"),
+        "{create}"
+    );
+    assert_eq!(help(&["help", "create"]), create);
+    assert_eq!(help(&["create", "--label", "x", "-h"]), create);
+    assert!(help(&["set", "BOGUS", "--help"]).starts_with("orchid set"));
+    assert!(help(&["await", "BOGUS", "--help"]).starts_with("orchid await"));
+    assert!(help(&["send", "--id", "BOGUS", "--help", "--", "x"]).starts_with("orchid send"));
+    assert_eq!(help(&["kill", "BOGUS", "--help"]), help(&["help", "stop"]));
+    // Neither starts the guided setup (which would prompt or fail without flags).
+    for args in [&["auth", "--help"][..], &["auth", "add", "--help"]] {
+        assert!(
+            help(args).contains("auth add [NAME | --name NAME]"),
+            "{args:?}"
+        );
+    }
+    assert!(fs::read_dir(root.join("connections"))
+        .unwrap()
+        .next()
+        .is_none());
+
+    // No session, lock or stray directory was created...
+    assert!(session_entries(root).is_empty());
+    let listed: serde_json::Value =
+        serde_json::from_slice(&run(binary, root, &["list"]).stdout).unwrap();
+    assert_eq!(listed, serde_json::json!({"sessions": []}));
+    // ...and help does not even initialize a missing root.
+    let fresh = root.join("fresh");
+    assert_eq!(help_text(binary, &fresh, &["create", "--help"]), create);
+    assert!(!fresh.exists());
+}
+
+#[test]
+fn global_help_lists_commands_and_unknown_topics_fail_like_unknown_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let global = help_text(binary, root, &["help"]);
+    for command in ["create", "send", "await", "list", "auth"] {
+        assert!(global.contains(&format!("  {command} ")), "{global}");
+    }
+    assert!(global.contains("orchid help COMMAND"), "{global}");
+    for args in [&["--help"][..], &["-h"], &[]] {
+        assert_eq!(help_text(binary, root, args), global, "{args:?}");
+    }
+    let unknown = run(binary, root, &["help", "bogus"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown command: bogus"));
+    assert_eq!(unknown.stderr, run(binary, root, &["bogus"]).stderr);
+    assert_eq!(
+        unknown.stderr,
+        run(binary, root, &["bogus", "--help"]).stderr
+    );
+}
+
+#[test]
+fn help_after_a_double_dash_is_message_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    orchid::config::init(root).unwrap();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let created: serde_json::Value =
+        serde_json::from_slice(&run(binary, root, &["create"]).stdout).unwrap();
+    let id = created["id"].as_str().unwrap();
+    let sent = run(
+        binary,
+        root,
+        &["send", "--no-run", "--id", id, "--", "--help"],
+    );
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let sent: serde_json::Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(sent["no_run"], true);
+    let session: serde_json::Value =
+        serde_json::from_slice(&run(binary, root, &["get", id]).stdout).unwrap();
+    assert_eq!(session["events"][0]["content"], "--help");
+}
+
 #[test]
 fn an_explicit_parent_must_be_an_existing_session() {
     let dir = tempfile::tempdir().unwrap();

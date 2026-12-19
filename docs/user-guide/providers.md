@@ -22,7 +22,7 @@ Anthropic API key, or run Claude Code itself.
 Every prompt has a flag, so scripts can run the same command without a terminal:
 
 ```bash
-orchid auth add [NAME] [--provider P] [--base-url URL] [--model MODEL] [--key-env VAR] [--header KEY=VALUE]... [--default]
+orchid auth add [NAME | --name NAME] [--provider P] [--base-url URL] [--model MODEL] [--key-env VAR] [--header KEY=VALUE]... [--default]
 orchid auth test <name>      # send one test request through an existing connection
 orchid auth list             # connections and Codex logins
 orchid auth login <name>     # sign in again with a ChatGPT subscription
