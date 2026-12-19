@@ -18,8 +18,8 @@ def main():
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve(strict=True))
     connection = json.loads((args.config / "connections" / (args.connection + ".json")).read_text())
-    if connection.get("model") != "gpt-6-astra":
-        raise RuntimeError("selected connection must use gpt-6-astra")
+    if connection.get("model") not in ("gpt-6-astra", "gpt-6.3-astra"):
+        raise RuntimeError("selected connection must use gpt-6-astra or gpt-6.3-astra")
     root = Path(tempfile.mkdtemp(prefix="orchid-astra-smoke-"))
     for name in ("agents", "connections", "prompts"):
         (root / name).mkdir()
