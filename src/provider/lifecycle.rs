@@ -3,7 +3,7 @@ use super::{dispatch, Provider, StreamEvent};
 use crate::{
     client::ClientError,
     config::Settings,
-    model::{Session, Usage},
+    model::{Event, Session, Usage},
 };
 use serde_json::Value;
 use std::io;
@@ -45,12 +45,12 @@ pub(super) fn try_run_with_progress(
 ) -> io::Result<String> {
     loop {
         inbox(session)?;
-        enforce_token_limit(session, settings.agent.max_tokens)?;
+        enforce_token_limit(session, settings)?;
         check(progress(session))?;
         let (answer, usage, calls) = collect(stream_with_retries(provider, settings, session)?);
         let input = match usage.as_ref() {
             Some(tokens) => tokens.input,
-            None => estimate_request_tokens(session, &settings.prompt()?),
+            None => estimate_request_tokens(&session.events, &settings.prompt()?),
         };
         session.metadata.token_estimate = input;
         record_usage(session, usage, input);
@@ -120,10 +120,9 @@ fn retryable(error: &io::Error) -> bool {
         .is_some_and(ClientError::retryable)
 }
 
-/// Estimates input tokens as a quarter of the bytes of the system prompt and the
-/// serialized messages sent to clients; used only when the provider reports no usage.
-fn estimate_request_tokens(session: &Session, system_prompt: &str) -> u32 {
-    let messages: usize = super::messages(session)
+/// Approximate one token per four bytes of prompt and serialized messages.
+fn estimate_request_tokens(events: &[Event], system_prompt: &str) -> u32 {
+    let messages: usize = super::messages(events)
         .iter()
         .map(|message| serde_json::to_string(message).map_or(0, |line| line.len() + 1))
         .sum();
@@ -132,13 +131,37 @@ fn estimate_request_tokens(session: &Session, system_prompt: &str) -> u32 {
         .min(u32::MAX as usize) as u32
 }
 
-/// Compare the configured limit only with the latest request's input usage.
-fn enforce_token_limit(session: &mut Session, limit: Option<i64>) -> io::Result<()> {
-    let Some(limit) = limit.filter(|limit| *limit >= 0) else {
+/// Events appended after the last provider measurement carry that request's
+/// count. Only those messages need adding to the measured context.
+fn pending_input(session: &Session, settings: &Settings) -> io::Result<u64> {
+    let usage = &session.metadata.token_usage;
+    if usage.method == "provider_reported" && usage.requests > 0 {
+        let start = session
+            .events
+            .partition_point(|e| e.token_usage.requests < usage.requests);
+        let added = estimate_request_tokens(&session.events[start..], "");
+        return Ok(u64::from(usage.marginal_input) + u64::from(added));
+    }
+    Ok(u64::from(estimate_request_tokens(
+        &session.events,
+        &settings.prompt()?,
+    )))
+}
+
+/// Guard the next request without changing the usage of the last completed one.
+fn enforce_token_limit(session: &mut Session, settings: &Settings) -> io::Result<()> {
+    let Some(limit) = settings
+        .agent
+        .max_tokens
+        .and_then(|n| u64::try_from(n).ok())
+    else {
         return Ok(());
     };
-    let input = session.metadata.token_estimate;
-    if i64::from(input) <= limit {
+    let mut input = u64::from(session.metadata.token_estimate);
+    if input <= limit {
+        input = pending_input(session, settings)?;
+    }
+    if input <= limit {
         return Ok(());
     }
     let reason = format!("token threshold exceeded: {input} > {limit}");
@@ -159,12 +182,15 @@ fn record_usage(session: &mut Session, usage: Option<Usage>, estimate: u32) {
         })
         .unwrap_or((estimate, 0, 0, "local_tokenizer"));
     // Provider usage is authoritative; the local estimate is only a fallback.
-    session.metadata.token_usage.marginal_input = input;
-    session.metadata.token_usage.cumulative_input += u64::from(input);
-    session.metadata.token_usage.cumulative_output += u64::from(output);
-    session.metadata.token_usage.cumulative_cached_input += u64::from(cached_input);
-    session.metadata.token_usage.requests += 1;
-    session.metadata.token_usage.method = method.into();
+    let totals = &mut session.metadata.token_usage;
+    totals.marginal_input = input;
+    totals.cumulative_input = totals.cumulative_input.saturating_add(input.into());
+    totals.cumulative_output = totals.cumulative_output.saturating_add(output.into());
+    totals.cumulative_cached_input = totals
+        .cumulative_cached_input
+        .saturating_add(cached_input.into());
+    totals.requests = totals.requests.saturating_add(1);
+    totals.method = method.into();
 }
 /// Performs the collect operation.
 fn collect(events: Vec<StreamEvent>) -> (String, Option<Usage>, Vec<(String, Value)>) {

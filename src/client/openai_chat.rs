@@ -1,5 +1,5 @@
 //! Provides the openai chat functionality.
-use super::{Client, ClientError, ClientErrorKind, ClientEvent, ClientRequest};
+use super::{base::token_count, Client, ClientError, ClientErrorKind, ClientEvent, ClientRequest};
 use crate::{
     config::{Credential, ResolvedConnection},
     model::{ToolCall, Usage},
@@ -178,11 +178,13 @@ fn read_stream(reader: impl std::io::BufRead) -> Result<Vec<ClientEvent>, Client
                 format!("OpenAI stream error: {message}"),
             ));
         }
-        if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+        let usage = &value["usage"];
+        if let Some(input) = token_count(&usage["prompt_tokens"]) {
             events.push(ClientEvent::Usage(Usage {
-                input: u32_value(usage.get("prompt_tokens")),
-                output: u32_value(usage.get("completion_tokens")),
-                cached_input: u32_value(usage.pointer("/prompt_tokens_details/cached_tokens")),
+                input,
+                output: token_count(&usage["completion_tokens"]).unwrap_or(0),
+                cached_input: token_count(&usage["prompt_tokens_details"]["cached_tokens"])
+                    .unwrap_or(0),
             }));
         }
         let choice = &value["choices"][0];
@@ -200,12 +202,4 @@ fn read_stream(reader: impl std::io::BufRead) -> Result<Vec<ClientEvent>, Client
     events.extend(calls.into_values().map(PendingCall::into_event));
     events.push(ClientEvent::Done);
     Ok(events)
-}
-
-/// Performs the u32 value operation.
-fn u32_value(value: Option<&Value>) -> u32 {
-    value
-        .and_then(Value::as_u64)
-        .and_then(|number| number.try_into().ok())
-        .unwrap_or(0)
 }

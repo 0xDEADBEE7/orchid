@@ -72,6 +72,11 @@ impl ClientError {
     }
 }
 
+/// Clamp out-of-range provider counts so they cannot wrap below a token cap.
+pub(super) fn token_count(value: &Value) -> Option<u32> {
+    value.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 /// Classifies an HTTP status. 408, 429 and 5xx are transient, except a 429 for an
 /// exhausted quota and 501/505, which repeat identically.
 pub fn status_kind(status: u16, body: &str) -> ClientErrorKind {

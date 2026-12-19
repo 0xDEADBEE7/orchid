@@ -405,6 +405,27 @@ fn codex_sse_maps_extracted_json_payload() {
 }
 
 #[test]
+fn oversized_usage_counts_saturate_in_both_clients() {
+    let large = u64::from(u32::MAX) + 2;
+    let codex = json!({"type":"response.completed","response":{"usage":{
+        "input_tokens":large,"output_tokens":large,"input_tokens_details":{"cached_tokens":large}
+    }}});
+    let chat = json!({"choices":[],"usage":{
+        "prompt_tokens":large,"completion_tokens":large,"prompt_tokens_details":{"cached_tokens":large}
+    }});
+    let expected = ClientEvent::Usage(orchid::model::Usage {
+        input: u32::MAX,
+        output: u32::MAX,
+        cached_input: u32::MAX,
+    });
+    let events = orchid::client::openai_codex::parse_sse(&codex.to_string());
+    assert!(events.contains(&expected), "{events:?}");
+    let body = format!("data: {chat}\n\ndata: [DONE]\n\n");
+    let events = orchid::client::openai_chat::parse_sse(&body).unwrap();
+    assert!(events.contains(&expected), "{events:?}");
+}
+
+#[test]
 fn transient_statuses_and_stream_errors_are_retryable() {
     use orchid::client::base::{status_kind, ClientErrorKind::*};
     for status in [408, 429, 500, 502, 503, 504, 529] {

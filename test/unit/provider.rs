@@ -97,6 +97,61 @@ fn token_threshold_stops_before_provider_request() {
 }
 
 #[test]
+fn token_limit_checks_the_pending_message_before_the_first_request() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    settings.agent.max_tokens = Some(40);
+    let mut session = Session::new(None, None, None);
+    session.append(Session::message("user", "a".repeat(200)));
+    let provider = Counted(AtomicUsize::new(0));
+    let error = run(&provider, &settings, &mut session).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(session.metadata.token_usage.requests, 0);
+}
+
+#[test]
+fn token_limit_counts_the_tool_result_before_the_follow_up_request() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    settings.agent.tools = vec!["fs_read".into()];
+    settings.agent.max_tokens = Some(300);
+    std::fs::write(dir.path().join("config.json"), " ".repeat(4000)).unwrap();
+    let mut session = Session::new(None, None, None);
+    let error = run(&ToolThenText(Cell::new(false)), &settings, &mut session).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(session.metadata.token_usage.requests, 1);
+    assert!(matches!(
+        session.events.last().unwrap().kind,
+        EventKind::ToolResult { .. }
+    ));
+}
+
+#[test]
+fn token_limit_adds_only_new_messages_to_the_reported_input() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    settings.agent.max_tokens = Some(1000);
+    let provider = Counted(AtomicUsize::new(0));
+    let mut session = Session::new(None, None, None);
+    session.append(Session::message("user", "old ".repeat(2000)));
+    session.metadata.token_estimate = 900;
+    session.metadata.token_usage.method = "provider_reported".into();
+    session.metadata.token_usage.marginal_input = 900;
+    session.metadata.token_usage.requests = 1;
+    session.append(Session::message("assistant", "ok".into()));
+    assert!(run(&provider, &settings, &mut session.clone()).is_ok());
+    session.append(Session::message("user", "new ".repeat(200)));
+    let error = run(&provider, &settings, &mut session).unwrap_err();
+    assert!(error.to_string().contains("token threshold exceeded"));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+    assert_eq!(session.metadata.token_estimate, 900);
+}
+
+#[test]
 fn cumulative_usage_does_not_count_toward_the_token_limit() {
     let dir = tempfile::tempdir().unwrap();
     orchid::config::init(dir.path()).unwrap();
@@ -206,6 +261,18 @@ fn provider_reported_usage_beats_local_estimate_and_tracks_cached_input() {
     assert_eq!(session.metadata.token_usage.cumulative_cached_input, 80);
     assert_eq!(session.metadata.token_usage.method, "provider_reported");
     assert_eq!(session.events.len(), 1);
+
+    let totals = &mut session.metadata.token_usage;
+    totals.cumulative_input = u64::MAX - 1;
+    totals.cumulative_output = u64::MAX - 1;
+    totals.cumulative_cached_input = u64::MAX - 1;
+    totals.requests = u64::MAX;
+    run(&Reported, &settings, &mut session).unwrap();
+    let totals = session.metadata.token_usage;
+    assert_eq!(totals.cumulative_input, u64::MAX);
+    assert_eq!(totals.cumulative_output, u64::MAX);
+    assert_eq!(totals.cumulative_cached_input, u64::MAX);
+    assert_eq!(totals.requests, u64::MAX);
 }
 
 #[test]

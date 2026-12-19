@@ -1,5 +1,5 @@
 //! Provides the mod functionality.
-use crate::model::{EventKind, Session, Usage};
+use crate::model::{Event, EventKind, Session, Usage};
 use serde_json::Value;
 use std::io;
 
@@ -35,7 +35,7 @@ pub struct ClientProvider {
 impl Provider for ClientProvider {
     /// Streams events for a request.
     fn stream(&self, session: &Session) -> io::Result<Vec<StreamEvent>> {
-        let messages = messages(session);
+        let messages = messages(&session.events);
         self.client
             .stream(request(self, messages))
             .map_err(io::Error::other)
@@ -43,10 +43,9 @@ impl Provider for ClientProvider {
     }
 }
 
-/// Performs the messages operation.
-pub(crate) fn messages(session: &Session) -> Vec<crate::client::Message> {
-    session
-        .events
+/// Render the same transcript events for requests and input estimates.
+fn messages(events: &[Event]) -> Vec<crate::client::Message> {
+    events
         .iter()
         .filter_map(|event| match &event.kind {
             EventKind::Message { role, content } => Some(crate::client::Message {

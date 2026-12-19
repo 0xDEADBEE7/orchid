@@ -2,7 +2,7 @@
 pub mod auth;
 pub mod compatibility;
 
-use super::{Client, ClientError, ClientErrorKind, ClientEvent, ClientRequest};
+use super::{base::token_count, Client, ClientError, ClientErrorKind, ClientEvent, ClientRequest};
 use crate::config::ResolvedConnection;
 use crate::model::{ToolCall, Usage};
 use serde_json::json;
@@ -185,12 +185,9 @@ fn completed_usage(value: &serde_json::Value) -> Option<Usage> {
         .pointer("/response/usage")
         .or_else(|| value.get("usage"))?;
     Some(Usage {
-        input: usage.get("input_tokens")?.as_u64()? as u32,
-        output: usage.get("output_tokens")?.as_u64()? as u32,
-        cached_input: usage
-            .pointer("/input_tokens_details/cached_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as u32,
+        input: token_count(&usage["input_tokens"])?,
+        output: token_count(&usage["output_tokens"])?,
+        cached_input: token_count(&usage["input_tokens_details"]["cached_tokens"]).unwrap_or(0),
     })
 }
 
