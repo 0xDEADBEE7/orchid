@@ -528,6 +528,26 @@ fn a_broken_ca_bundle_is_reported_by_name_before_any_request() {
 }
 
 #[test]
+fn auth_add_reports_a_missing_ca_bundle_during_model_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bundle = root.join("missing.pem");
+    let output = Command::new(env!("CARGO_BIN_EXE_orchid"))
+        .env("HOME", root)
+        .env("ORCHID_CA_BUNDLE", &bundle)
+        .arg("--config")
+        .arg(root)
+        .args(["auth", "add", "local", "--provider", "lmstudio"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains(bundle.to_str().unwrap()), "{message}");
+    assert!(!root.join("connections/local.json").exists());
+}
+
+#[test]
 fn send_treats_control_flags_after_the_separator_as_messages() {
     let dir = tempfile::tempdir().unwrap();
     let binary = env!("CARGO_BIN_EXE_orchid");

@@ -162,17 +162,18 @@ fn safe_config_error(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Lists the endpoint's model IDs (OpenAI-compatible `GET /models`), if it answers.
+/// List models when the endpoint answers. A broken CA bundle is a configuration error.
 pub(super) fn model_ids(
     root: &Path,
     url: reqwest::Url,
     azure: bool,
     key: Option<&str>,
-) -> Vec<String> {
-    // Best effort: a CA bundle problem is reported by the test request instead.
+) -> io::Result<Vec<String>> {
     let builder = reqwest::blocking::Client::builder();
-    let Ok(http) = ca_bundle(root).and_then(|bundle| client(bundle.as_ref(), builder)) else {
-        return Vec::new();
+    let http = match ca_bundle(root).and_then(|bundle| client(bundle.as_ref(), builder)) {
+        Ok(http) => http,
+        Err(error) if error.retryable() => return Ok(Vec::new()),
+        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
     };
     let mut request = http.get(url).timeout(Duration::from_secs(10));
     if let Some(Ok(key)) = key.map(resolve_secret) {
@@ -191,5 +192,5 @@ pub(super) fn model_ids(
         .filter_map(|model| Some(model["id"].as_str()?.to_owned()))
         .collect();
     ids.sort();
-    ids
+    Ok(ids)
 }

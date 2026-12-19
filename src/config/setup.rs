@@ -209,7 +209,7 @@ fn pick_model(
     if let Some(model) = flag_value(ui.args, "--model") {
         return Ok(model);
     }
-    let models = model_ids(&settings.root, models_url, preset.key == "azure", key);
+    let models = model_ids(&settings.root, models_url, preset.key == "azure", key)?;
     if ui.interactive && !models.is_empty() {
         let shown = models[..models.len().min(12)].join(", ");
         let more = models.len().saturating_sub(12);
