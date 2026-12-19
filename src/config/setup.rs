@@ -1,15 +1,13 @@
 //! `orchid auth add`: guided connection setup for common providers and custom
 //! endpoints. Every prompt has a flag, so scripts can run it without a terminal.
+use super::connection::{model_ids, validate_connection};
 use super::prompt::{flag_value, invalid, read_line, read_secret, Prompter};
-use super::{validate_connection, Connection, Settings};
-use crate::client::http::{ca_bundle, client};
+use super::{Connection, Settings};
 use serde_json::{json, Map, Value};
 use std::{
     fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
-    time::Duration,
 };
 
 /// A provider: how its connection is written and what the user is asked.
@@ -234,33 +232,6 @@ fn pick_model(
             preset.model
         },
     )
-}
-
-/// Lists the endpoint's model IDs (OpenAI-compatible `GET /models`), if it answers.
-fn model_ids(root: &Path, url: reqwest::Url, azure: bool, key: Option<&str>) -> Vec<String> {
-    // Best effort: a CA bundle problem is reported by the test request instead.
-    let builder = reqwest::blocking::Client::builder();
-    let Ok(http) = ca_bundle(root).and_then(|bundle| client(bundle.as_ref(), builder)) else {
-        return Vec::new();
-    };
-    let mut request = http.get(url).timeout(Duration::from_secs(10));
-    if let Some(Ok(key)) = key.map(super::resolve_secret) {
-        request = if azure {
-            request.header("api-key", key)
-        } else {
-            request.bearer_auth(key)
-        };
-    }
-    let body: Value = request
-        .send()
-        .and_then(|response| response.json())
-        .unwrap_or_default();
-    let ids = body["data"].as_array().into_iter().flatten();
-    let mut ids: Vec<String> = ids
-        .filter_map(|model| Some(model["id"].as_str()?.to_owned()))
-        .collect();
-    ids.sort();
-    ids
 }
 
 /// `--header KEY=VALUE` flags, plus (for custom endpoints and Azure, on a

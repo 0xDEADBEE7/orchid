@@ -1,17 +1,17 @@
-//! Provides the main functionality.
+//! Orchid CLI entry point, command dispatch and help.
 mod cli_args;
 mod cli_control;
 mod cli_send;
+mod cli_session;
 
 use cli_args::{checked_value, invalid, options};
 use orchid::{
     config::{init, Settings},
-    model::Session,
     store::{default_root, Store},
 };
 use std::{env, io, path::PathBuf, process::ExitCode};
 
-/// Performs the main operation.
+/// Print one command result or a structured error.
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
         Ok(output) => {
@@ -30,7 +30,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs the requested operation.
+/// Resolve global options and dispatch the requested command.
 fn run(mut args: Vec<String>) -> io::Result<String> {
     let root = root_arg(&mut args)?;
     if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V") {
@@ -81,7 +81,7 @@ const COMMANDS: &[Command] = &[
             "  --parent ID      existing session to report to (default $ORCHID_SESSION_ID)",
             "Prints {id, status, agent}.",
         ],
-        run: |a, s, c| create(s, c, a),
+        run: |a, s, c| cli_session::create(s, c, a),
     },
     Command {
         name: "send",
@@ -110,28 +110,28 @@ const COMMANDS: &[Command] = &[
         usage: "get ID [--last-message]",
         about: "Reads a session (never waits or changes it)",
         details: &["Prints the session, or {id, last_message}."],
-        run: |a, s, _| get(s, a),
+        run: |a, s, _| cli_session::get(s, a),
     },
     Command {
         name: "list",
         usage: "list",
         about: "Lists sessions, oldest first",
         details: &["Prints {sessions: [{id, label}]}."],
-        run: |_, s, _| list(s),
+        run: |_, s, _| cli_session::list(s),
     },
     Command {
         name: "set",
         usage: "set ID [--label L] [--working-dir D]",
         about: "Edits a session's label or working directory",
         details: &["Prints {id, updated}."],
-        run: |a, s, _| set(s, a),
+        run: |a, s, _| cli_session::set(s, a),
     },
     Command {
         name: "session",
         usage: "session ID --agent A",
         about: "Re-copies an agent (and its prompt) into a session",
         details: &["Prints {id, agent, updated}."],
-        run: |a, s, c| session(s, c, a),
+        run: |a, s, c| cli_session::session(s, c, a),
     },
     Command {
         name: "stop",
@@ -148,14 +148,14 @@ const COMMANDS: &[Command] = &[
             "Wait for the session to finish or run 'orchid stop ID' before deleting it.",
             "Prints {id, archived}.",
         ],
-        run: |a, s, _| delete(s, a),
+        run: |a, s, _| cli_session::delete(s, a),
     },
     Command {
         name: "agent",
         usage: "agent",
         about: "Lists agents and whether they resolve",
         details: &["Prints {agents: [{name, prompt, connection, valid, error?}]}."],
-        run: |_, _, c| agent(c),
+        run: |_, _, c| cli_session::agent(c),
     },
     Command {
         name: "auth",
@@ -256,145 +256,4 @@ fn root_arg(args: &mut Vec<String>) -> io::Result<PathBuf> {
             .is_some_and(|v| !v.starts_with("--") && v != "-h");
     args.drain(index..=index + usize::from(separate));
     Ok(root)
-}
-
-/// Performs the create operation.
-fn create(store: &Store, settings: &Settings, args: &[String]) -> io::Result<String> {
-    // Sessions created from another session's tools or hooks record it as
-    // their parent, which the notify-parent hook reports back to.
-    let parent = match checked_value(args, "--parent")? {
-        Some(id) => Some(existing_session(store, id)?),
-        // Unchecked: workers run `--config OTHER create`, a root their own id isn't in.
-        None => env::var("ORCHID_SESSION_ID").ok(),
-    };
-    let label = checked_value(args, "--label")?;
-    let working_dir = checked_value(args, "--working-dir")?
-        .map(canonical_dir)
-        .transpose()?;
-    let name = checked_value(args, "--agent")?.unwrap_or_else(|| "default".into());
-    let mut agent = settings.agent_named(&name)?;
-    if let Some(connection) = checked_value(args, "--connection")? {
-        agent.connection = connection;
-    }
-    let prompt = settings.prompt_text(&agent.prompt)?;
-    let mut session = Session::new(label, working_dir, Some(agent));
-    session.metadata.agent_name = Some(name.clone());
-    session.metadata.parent = parent;
-    let id = session.metadata.id.clone();
-    store.create_with_prompt(&session, &prompt)?;
-    Ok(serde_json::json!({"id":id,"status":"idle","agent":name}).to_string())
-}
-
-/// Returns `id` if it names an existing (not archived) session in this root,
-/// without creating anything.
-fn existing_session(store: &Store, id: String) -> io::Result<String> {
-    if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', '\0']) {
-        return Err(invalid(&format!("--parent {id:?} is not a session id")));
-    }
-    match store.metadata(&id) {
-        // Case-insensitive file systems and links can resolve other spellings.
-        Ok(metadata) if metadata.id == id => Ok(id),
-        Ok(_) => Err(invalid(&format!("--parent {id}: no such session"))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Err(invalid(&format!("--parent {id}: no such session")))
-        }
-        Err(error) => Err(io::Error::new(
-            error.kind(),
-            format!("--parent {id}: {error}"),
-        )),
-    }
-}
-
-/// Performs the agent operation.
-fn agent(settings: &Settings) -> io::Result<String> {
-    serde_json::to_string(&serde_json::json!({"agents": settings.agent_summaries()?}))
-        .map_err(io::Error::other)
-}
-
-/// Performs the session operation.
-fn session(store: &Store, settings: &Settings, args: &[String]) -> io::Result<String> {
-    let id = args
-        .first()
-        .ok_or_else(|| invalid("session requires an id"))?;
-    let name =
-        checked_value(&args[1..], "--agent")?.ok_or_else(|| invalid("session requires --agent"))?;
-    let agent = settings.agent_named(&name)?;
-    let prompt = settings.prompt_text(&agent.prompt)?;
-    store.update_with_prompt(id, &prompt, |session| {
-        session.metadata.agent = agent;
-        session.metadata.agent_name = Some(name.clone());
-    })?;
-    Ok(serde_json::json!({"id":id,"agent":name,"updated":true}).to_string())
-}
-
-/// Lists sessions' ids and labels, oldest first, reading only their metadata.
-fn list(store: &Store) -> io::Result<String> {
-    let mut sessions = store.list_metadata()?;
-    sessions.sort_by_key(|metadata| metadata.created_at);
-    let sessions: Vec<_> = sessions
-        .into_iter()
-        .map(|metadata| serde_json::json!({"id": metadata.id, "label": metadata.label}))
-        .collect();
-    serde_json::to_string(&serde_json::json!({"sessions":sessions})).map_err(io::Error::other)
-}
-
-/// Performs the get operation.
-fn get(store: &Store, args: &[String]) -> io::Result<String> {
-    let id = args.first().ok_or_else(|| invalid("get requires an id"))?;
-    let session = store.load(id)?;
-    if options(args).iter().any(|x| x == "--last-message") {
-        return Ok(serde_json::json!({"id":id,"last_message":session.last_message()}).to_string());
-    }
-    serde_json::to_string(&session).map_err(io::Error::other)
-}
-
-/// Performs the set operation.
-fn set(store: &Store, args: &[String]) -> io::Result<String> {
-    let id = args
-        .first()
-        .ok_or_else(|| invalid("set requires an id"))?
-        .clone();
-    if let Some(flag) = args[1..]
-        .iter()
-        .filter(|arg| arg.starts_with("--"))
-        .find(|arg| !matches!(arg.split('=').next(), Some("--label" | "--working-dir")))
-    {
-        return Err(invalid(&format!("set: unknown flag {flag}")));
-    }
-    let label = checked_value(&args[1..], "--label")?;
-    let dir = checked_value(&args[1..], "--working-dir")?
-        .map(canonical_dir)
-        .transpose()?;
-    store.update(&id, |s| {
-        if label.is_some() {
-            s.metadata.label = label;
-        }
-        if dir.is_some() {
-            s.metadata.working_dir = dir;
-        }
-    })?;
-    Ok(serde_json::json!({"id":id,"updated":true}).to_string())
-}
-
-/// Performs the delete operation.
-fn delete(store: &Store, args: &[String]) -> io::Result<String> {
-    let id = args
-        .first()
-        .ok_or_else(|| invalid("delete requires an id"))?;
-    store.archive(id)?;
-    Ok(serde_json::json!({"id":id,"archived":true}).to_string())
-}
-
-/// Resolves a working directory to an existing absolute path, so tools and hooks
-/// agree on it regardless of where a command was run.
-fn canonical_dir(dir: String) -> io::Result<String> {
-    let path = std::fs::canonicalize(&dir).map_err(|error| {
-        io::Error::new(error.kind(), format!("working directory {dir}: {error}"))
-    })?;
-    if !path.is_dir() {
-        return Err(invalid(&format!(
-            "working directory {dir} is not a directory"
-        )));
-    }
-    Ok(path.to_string_lossy().into_owned())
 }

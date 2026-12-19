@@ -43,10 +43,10 @@ become a `failure` (or `termination`) event with the reason in
 
 | Path | Role |
 |---|---|
-| `src/main.rs`, `src/cli_*.rs` | command dispatch, `send`, `await`/`stop`, argument helpers |
-| `src/config.rs`, `src/agent.rs`, `src/config/auth_command.rs` | config root, agents, connections, credentials, `auth` |
+| `src/main.rs`, `src/cli_*.rs` | command dispatch and help, session commands, `send`, `await`/`stop`, argument helpers |
+| `src/config.rs`, `src/agent.rs`, `src/config/` | settings, agents, connection resolution and discovery in `connection.rs`, `auth` and setup |
 | `src/model.rs` | sessions, events, metadata |
-| `src/store.rs`, `src/store/queue.rs` | locked persistence and the message queue |
+| `src/store.rs`, `src/store/` | session locking, staged writes in `persist.rs` and the message queue |
 | `src/provider/` | the turn loop, retries, tool dispatch, the worker |
 | `src/client/` | OpenAI-compatible chat and Codex Responses clients, shared error classification, HTTP/TLS setup (`http.rs`: CA bundle) |
 | `src/hooks.rs` | hook execution and the exit-2 rule |
