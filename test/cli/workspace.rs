@@ -199,7 +199,7 @@ fn configure_connection(root: &Path, listener: &std::net::TcpListener) {
 
 fn bash_session(root: &Path, listener: &std::net::TcpListener) -> String {
     configure_connection(root, listener);
-    let agent = json!({"prompt":"default", "connection":"test", "tools":["bash"]});
+    let agent = json!({"prompt":"default", "connection":"test", "tools":["bash", "fs_read"]});
     fs::write(root.join("agents/default.json"), agent.to_string()).unwrap();
     let work = root.join("work");
     fs::create_dir(&work).unwrap();
@@ -208,7 +208,17 @@ fn bash_session(root: &Path, listener: &std::net::TcpListener) -> String {
 }
 
 fn bash_result(root: &Path, id: &str, listener: &std::net::TcpListener, cmd: &str) -> Value {
-    let function = json!({"name":"bash", "arguments":json!({"cmd":cmd}).to_string()});
+    tool_result(root, id, listener, "bash", json!({"cmd":cmd}))
+}
+
+fn tool_result(
+    root: &Path,
+    id: &str,
+    listener: &std::net::TcpListener,
+    name: &str,
+    args: Value,
+) -> Value {
+    let function = json!({"name":name, "arguments":args.to_string()});
     let call = json!({"index":0, "id":"probe", "function":function});
     answer(listener, json!({"tool_calls":[call]}));
     let request = answer(listener, json!({"content":"finished"}));
@@ -261,11 +271,12 @@ fn bash_gets_session_context_without_host_secrets() {
     assert!(output.status.success());
     let cmd = r#"
         test -d "$TMPDIR" && test -z "${SCRATCH_DIR+x}" || exit 1
-        echo "$SHELL:$ORCHDID_MODEL:$LANG:${HOST_ONLY-unset}:${ORCHID_PARENT_SESSION_ID-unset}"
+        echo "$SHELL:$ORCHID_MODEL:$LANG:${HOST_ONLY-unset}:${ORCHID_PARENT_SESSION_ID-unset}"
         echo "$WORKSPACE"
         echo "$TMPDIR"
     "#;
-    let tmp = std::path::Path::new("/tmp/orchid").join(&id);
+    let uid = unsafe { libc::geteuid() };
+    let tmp = std::path::PathBuf::from(format!("/tmp/orchid-{uid}/{id}"));
     let result = bash_result(root, &id, &listener, cmd);
     assert!(!session.join("tmp").exists());
     assert!(!session.join("scratch").exists());
@@ -277,6 +288,36 @@ fn bash_gets_session_context_without_host_secrets() {
             tmp.canonicalize().unwrap().display(),
             tmp.display()
         )
+    );
+}
+
+#[test]
+fn file_tools_only_get_their_own_session_temp_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = &dir.path().canonicalize().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let first = bash_session(root, &listener);
+    let second = cli(root, &["create", "--working-dir", root.to_str().unwrap()]);
+    let second = second["id"].as_str().unwrap();
+    let write = |id: &str| {
+        cli(root, &["send", "--id", id, "write"]);
+        let cmd =
+            r#"printf %s "$ORCHID_SESSION_ID" > "$TMPDIR/probe" && printf %s "$TMPDIR/probe""#;
+        bash_result(root, id, &listener, cmd)
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let own = write(&first);
+    let other = write(second);
+    cli(root, &["send", "--id", &first, "read"]);
+    let paths = json!({"paths":[own, other]});
+    let result = tool_result(root, &first, &listener, "fs_read", paths);
+    let files: Value = serde_json::from_str(result.as_str().unwrap()).unwrap();
+    assert_eq!(files[&own], first);
+    assert_eq!(
+        files[&other]["error"],
+        "path is outside the session workspace"
     );
 }
 

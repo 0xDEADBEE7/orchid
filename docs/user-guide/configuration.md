@@ -127,8 +127,8 @@ from an allowlist, not the worker's full environment.
 - Host: `HOME`, `USER`, `LOGNAME`, `PATH`, `TZ` if set, and `LANG` (defaults
   to `en_US.UTF-8`). `SHELL` is `/bin/bash`; Bash sets `PWD`.
 - Session: `ORCHID_BIN`, `ORCHID_CONFIG`, `ORCHID_SESSION_ID`,
-  `ORCHID_PARENT_SESSION_ID` for children, and `ORCHDID_MODEL`.
-- `TMPDIR` points to `/tmp/orchid/<session-id>/`. Each Bash-enabled worker
+  `ORCHID_PARENT_SESSION_ID` for children, and `ORCHID_MODEL`.
+- `TMPDIR` points to `/tmp/orchid-<uid>/<session-id>/`. Each Bash-enabled worker
   creates or reuses it. Both directories below `/tmp` must be owned by the
   worker user with mode `0700`. Cleanup depends on the OS; keep durable
   work elsewhere.

@@ -52,27 +52,20 @@ pub(crate) fn prepare(
     model: &str,
 ) -> io::Result<()> {
     let context = &mut settings.bash_context;
-    context.push(("ORCHDID_MODEL", model.into()));
+    context.push(("ORCHID_MODEL", model.into()));
     if let Some(parent) = &session.metadata.parent {
         context.push(("ORCHID_PARENT_SESSION_ID", parent.into()));
     }
     let id = uuid::Uuid::parse_str(&session.metadata.id)
         .map_err(|_| super::invalid("invalid session ID"))?;
-    let parent = Path::new("/tmp/orchid");
-    private_dir(parent)?;
+    let uid = unsafe { libc::geteuid() };
+    let parent = Path::new("/tmp").join(format!("orchid-{uid}"));
+    private_dir(&parent)?;
     let tmp = parent.join(id.to_string());
     private_dir(&tmp)?;
     context.push(("TMPDIR", tmp.as_os_str().to_owned()));
     // macOS resolves /tmp to /private/tmp for file-tool checks.
-    let root = tmp.canonicalize()?;
-    let base = session.metadata.working_dir.as_deref().map(Path::new);
-    let roots = settings
-        .agent
-        .workspace
-        .get_or_insert_with(|| vec![base.unwrap_or(&settings.root).to_owned()]);
-    if !roots.contains(&root) {
-        roots.push(root);
-    }
+    settings.temp_root = Some(tmp.canonicalize()?);
     Ok(())
 }
 
@@ -89,14 +82,13 @@ fn baseline(shell: &mut Command, settings: &Settings, dir: &Path) {
 }
 
 fn context(shell: &mut Command, settings: &Settings, dir: &Path) {
-    let workspace = match &settings.agent.workspace {
-        Some(roots) => roots
-            .iter()
-            .map(|p| p.as_os_str())
-            .collect::<Vec<_>>()
-            .join(OsStr::new(" ")),
-        None => dir.as_os_str().to_owned(),
-    };
+    let workspace = crate::workspace::Workspace::new(&settings.agent, dir)
+        .with_temp(settings.temp_root.as_deref())
+        .roots()
+        .iter()
+        .map(|p| p.as_os_str())
+        .collect::<Vec<_>>()
+        .join(OsStr::new(" "));
     shell
         .env("SHELL", "/bin/bash")
         .env("WORKSPACE", workspace)
