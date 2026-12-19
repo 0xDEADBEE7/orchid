@@ -149,6 +149,39 @@ fn token_estimates_use_the_same_prompt_as_the_running_client() {
 }
 
 #[test]
+fn auto_compact_obeys_the_same_strict_limit_and_skips_echo() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let mut settings = Settings::load(dir.path()).unwrap();
+    assert!(!settings.agent.auto_compact);
+    settings.agent.auto_compact = true;
+    settings.agent.connection = "local".into();
+    let mut s = Session::new(None, None, None);
+    s.append(Session::message("user", "x".repeat(3000)));
+    s.append(Session::message("assistant", "y".repeat(2500)));
+    s.append(Session::message("user", "continue".into()));
+    let mut measured = s.clone();
+    run(&Chunks, &settings, &mut measured).unwrap();
+    let exact = i64::from(measured.metadata.token_estimate);
+    for cap in [None, Some(-1), Some(exact), Some(exact + 1)] {
+        settings.agent.max_tokens = cap;
+        assert_eq!(run(&Chunks, &settings, &mut s.clone()).unwrap(), "ab");
+    }
+    settings.agent.max_tokens = Some(exact - 1);
+    let error = run(&Chunks, &settings, &mut s.clone()).unwrap_err();
+    assert!(error.to_string().contains("summary request failed"));
+    settings.agent.connection = "echo".into();
+    for cap in [0, exact - 1] {
+        settings.agent.max_tokens = Some(cap);
+        let error = run(&Chunks, &settings, &mut s.clone()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("token threshold exceeded: {exact} > {cap}")
+        );
+    }
+}
+
+#[test]
 fn token_limit_checks_the_pending_message_before_the_first_request() {
     let dir = tempfile::tempdir().unwrap();
     orchid::config::init(dir.path()).unwrap();

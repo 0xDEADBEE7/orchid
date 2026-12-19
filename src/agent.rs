@@ -19,6 +19,9 @@ pub struct Agent {
     /// Input-token cap checked before each request; negative or absent = none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<i64>,
+    /// Try to summarise older work once when the next request exceeds the cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_compact: bool,
     /// Hooks that run for this agent's sessions, after the global hooks.
     #[serde(default, skip_serializing_if = "HookMap::is_empty")]
     pub hooks: HookMap,

@@ -24,6 +24,7 @@ For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
   "connection": "codex",
   "tools": ["bash", "fs_read", "fs_edit"],
   "max_tokens": 120000,
+  "auto_compact": true,
   "hooks": {"on-tool-call": [{"script": "hooks/guard.sh", "timeout": 10}]}
 }
 ```
@@ -40,6 +41,10 @@ For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
   sessions where the previous prompt is unknown. Orchid estimates one token
   per four bytes, so the provider's actual count may differ. Cumulative usage
   never counts toward the cap.
+- `auto_compact` defaults to `false`. If the next input exceeds `max_tokens`,
+  the worker terminates the turn unless compaction is enabled. An input at
+  the limit still fits. An uncapped agent never compacts. A zero cap and
+  the `echo` connection leave compaction disabled.
 - `hooks`: run for this agent's sessions after the global hooks in `config.json`.
   See [Hooks](hooks.md).
 
@@ -51,6 +56,22 @@ existing session with `orchid session <id> --agent <name>`. A running worker
 keeps its current agent and prompt, including for queued messages. The next
 worker picks up the change. To raise one session's limit, edit
 `agent.max_tokens` in its `metadata.json`.
+
+### Auto-compaction
+
+With the example above, a pending input of 120,001 tokens triggers one
+compaction attempt. Orchid keeps unanswered user messages and the latest
+tool exchange of the active turn intact. It aims to keep about a quarter
+of the limit in recent messages. The same model gets a separate request
+to summarise the older work, without tools or connection `params`.
+That call takes time and counts towards cumulative usage.
+
+Both the summary request and the next reply must fit the input cap.
+If no safe split fits or the summary fails validation, the turn terminates
+with the original history intact. On success Orchid [archives the old
+transcript](cli.md#session-history), then checks newly queued messages
+before requesting a reply. If they put it over the cap again, the turn
+terminates with those messages saved. A later `send` can resume the session.
 
 ## Connections
 

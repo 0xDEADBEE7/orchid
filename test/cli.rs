@@ -1,5 +1,9 @@
 use std::{fs, process::Command};
 
+#[path = "cli/compaction.rs"]
+mod compaction;
+mod http;
+
 fn run(binary: &str, root: &std::path::Path, args: &[&str]) -> std::process::Output {
     // Keep the developer's CA bundle and any enclosing orchid session out of the test.
     // Proxy variables would also take requests meant for local test servers.
@@ -252,31 +256,15 @@ fn stop_on_idle_session_is_a_no_op_and_working_dirs_are_absolute() {
     assert_eq!(get(&id)["events"].as_array().unwrap().len(), 0);
 }
 
-fn serve_chat(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0u8; 65536];
-        let read = stream.read(&mut request).unwrap();
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(reply.as_bytes()).unwrap();
-        String::from_utf8_lossy(&request[..read]).into_owned()
-    });
-    (format!("http://127.0.0.1:{port}/v1"), server)
-}
-
 #[test]
 fn auth_test_requires_a_nonblank_reply() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     orchid::config::init(root).unwrap();
-    let (base, server) =
-        serve_chat("data: {\"choices\":[{\"delta\":{\"content\":\"  \"}}]}\n\ndata: [DONE]\n\n");
+    let (base, server) = http::serve_once(
+        "200 OK",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"  \"}}]}\n\ndata: [DONE]\n\n",
+    );
     let config = serde_json::json!({"interface":"openai", "base_url":base, "model":"m"});
     fs::write(root.join("connections/local.json"), config.to_string()).unwrap();
     let output = run(
@@ -295,8 +283,10 @@ fn auth_test_requires_a_nonblank_reply() {
 
 #[test]
 fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
-    let (base, server) =
-        serve_chat("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n");
+    let (base, server) = http::serve_once(
+        "200 OK",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n",
+    );
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     orchid::config::init(root).unwrap();
@@ -314,7 +304,7 @@ fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
         (added["default"].as_bool(), added["test"]["reply"].as_str()),
         (Some(true), Some("OK"))
     );
-    let request = server.join().unwrap();
+    let (request, _) = server.join().unwrap();
     assert!(request.starts_with("POST /v1/chat/completions") && request.contains("x-team: core"));
     let agent: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(root.join("agents/default.json")).unwrap())

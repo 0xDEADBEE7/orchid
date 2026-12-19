@@ -1,5 +1,5 @@
 //! Publish session metadata last while the caller holds the session lock.
-use crate::model::Session;
+use crate::model::{Event, Session};
 use std::{
     fs,
     io::{self, Write},
@@ -27,6 +27,7 @@ pub(super) fn create(dir: &Path, save: impl FnOnce() -> io::Result<()>) -> io::R
 /// Stage both replacements before extending the transcript. If a later step
 /// fails, undo just the new bytes and restore the old prompt.
 pub(super) fn save(dir: &Path, session: &Session, prompt: Option<&str>) -> io::Result<()> {
+    crate::model::validate_compaction(&session.events)?;
     let json = serde_json::to_vec_pretty(&session.metadata).map_err(io::Error::other)?;
     let metadata = Staged::write(dir, "metadata.json", &json)?;
     let prompt = prompt
@@ -34,19 +35,49 @@ pub(super) fn save(dir: &Path, session: &Session, prompt: Option<&str>) -> io::R
         .transpose()?;
     let path = dir.join("events.jsonl");
     let stored = fs::read_to_string(&path)?;
-    let count = stored
+    let mut lines = stored
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .count();
+        .peekable();
+    super::rotation::check_generation(lines.peek().copied(), session)?;
     let new = session
         .events
-        .get(count..)
+        .get(lines.count()..)
         .ok_or_else(|| io::Error::other("event stream cannot shrink"))?;
     let publish = || publish(prompt, metadata);
     if new.is_empty() {
         return publish();
     }
     append(&path, new, publish)
+}
+
+/// The final rename commits both the new active transcript and the snapshot.
+pub(super) fn rotate(dir: &Path, archive: &Path, events: &[Event]) -> io::Result<()> {
+    let old = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("events.jsonl"))?;
+    let permissions = writable(&old)?.permissions();
+    let (staged, mut output) = Staged::create(dir, "events.jsonl")?;
+    output.set_permissions(permissions)?;
+    write_events(&mut output, events)?;
+    commit_rotation(dir, archive, staged)
+}
+
+/// Never leave an alias of the active file behind when publication fails.
+fn commit_rotation(dir: &Path, archive: &Path, staged: Staged) -> io::Result<()> {
+    fs::hard_link(&staged.path, archive)?;
+    if let Err(error) = staged.publish() {
+        super::rotation::recover(dir)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(super) fn discard(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// A same-directory temporary file. Abandoning a save removes its staged files.
@@ -56,19 +87,21 @@ struct Staged {
 }
 
 impl Staged {
-    fn write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
+    fn create(dir: &Path, name: &str) -> io::Result<(Self, fs::File)> {
         let temp = dir.join(format!("{name}.tmp"));
         // Only this session's writer holds the lock. Unlink a stale temporary
         // file before writing so an old link cannot redirect the write.
-        match fs::remove_file(&temp) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        let mut output = fs::File::create_new(&temp)?;
+        discard(&temp)?;
+        let output = fs::File::create_new(&temp)?;
         let staged = Self {
             path: dir.join(name),
             temp,
         };
+        Ok((staged, output))
+    }
+
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
+        let (staged, mut output) = Self::create(dir, name)?;
         output.write_all(bytes)?;
         Ok(staged)
     }
@@ -145,22 +178,40 @@ fn append<T: serde::Serialize>(
         .append(true)
         .open(path)?;
     let original = writable(&file)?.len();
-    let result = events.iter().try_for_each(|event| {
-        let mut line = serde_json::to_vec(event).map_err(io::Error::other)?;
-        line.push(b'\n');
-        file.write_all(&line)
-    });
-    if let Err(error) = result.and_then(|_| publish()) {
+    if let Err(error) = write_events(&mut file, events).and_then(|_| publish()) {
         file.set_len(original)?;
         return Err(error);
     }
     Ok(())
 }
 
+fn write_events<T: serde::Serialize>(file: &mut fs::File, events: &[T]) -> io::Result<()> {
+    events.iter().try_for_each(|event| {
+        let mut line = serde_json::to_vec(event).map_err(io::Error::other)?;
+        line.push(b'\n');
+        file.write_all(&line)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Store;
+
+    #[test]
+    fn failed_rotation_rename_removes_the_link_before_a_failure_can_be_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path()).unwrap();
+        let session = Session::new(None, None, None);
+        store.create(&session).unwrap();
+        let dir = store.path(&session.metadata.id);
+        let archive = dir.join("archive-0.jsonl");
+        let staged = Staged::write(&dir, "events.jsonl", b"replacement").unwrap();
+        fs::remove_file(&staged.temp).unwrap();
+        assert!(commit_rotation(&dir, &archive, staged).is_err());
+        assert!(!archive.exists());
+        assert_eq!(store.load(&session.metadata.id).unwrap(), session);
+    }
 
     #[test]
     fn failed_initial_save_releases_only_the_new_session_id() {

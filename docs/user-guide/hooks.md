@@ -17,12 +17,17 @@ made at `create`; global hooks are always read live.
 
 | Event | When |
 |---|---|
-| `on-event` | After any event is stored (user or assistant message, tool call, tool result, failure, termination). For a new user message, before it is stored. |
+| `on-event` | Before a user message is stored. After storing an assistant message, tool call, tool result, failure or termination. |
 | `on-tool-call` | After a tool call is stored, before the tool runs. |
 | `on-turn-end` | After a worker finishes a turn, whether it succeeded or failed. |
 
 Filter `on-event` by `.event.event_type` (`message`, `tool_call`, `tool_result`,
 `failure`, `termination`), e.g. `jq -e '.event.event_type == "failure"'`.
+
+[Auto-compaction](configuration.md#auto-compaction) replaces the active
+history. The next hook sees the leading `compaction` event and retained
+events in `.session.events`. Rotation fires no hooks for those records and
+adds no extra `on-turn-end`. Use `event_id` when tracking events across turns.
 
 ## Input
 

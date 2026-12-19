@@ -15,15 +15,15 @@ pub fn run_command(
     let id = command_id(args)?;
     let (mut session, prompt) = load_session(store, settings, &id)?;
     session.metadata.pid = Some(std::process::id());
-    let settings = &settings.for_session(&session);
+    let mut settings = settings.for_session(&session);
     // Record setup failures so the session does not stay marked running.
-    let provider = match prompt.and_then(|text| configured_provider(settings, text)) {
+    let provider = match prompt.and_then(|text| configured_provider(&mut settings, text)) {
         Ok(provider) => provider,
         Err(error) => {
-            return finish_failure(store, settings, &id, session.events.len(), session, error)
+            return finish_failure(store, &settings, &id, session.events.len(), session, error)
         }
     };
-    run_provider(store, settings, &id, session, &provider)
+    run_provider(store, &settings, &id, session, &provider)
 }
 
 /// Log failures that prevent loading the worker's session.
@@ -44,7 +44,7 @@ fn load_session(
     })
 }
 
-/// Performs the run provider operation.
+/// Run another turn if a message arrived while the worker was finishing.
 fn run_provider(
     store: &crate::store::Store,
     settings: &Settings,
@@ -52,13 +52,10 @@ fn run_provider(
     mut session: Session,
     provider: &dyn Provider,
 ) -> io::Result<String> {
-    // Persist each step, then fire on-event for the new events; a hook block
-    // (exit 2) is returned to the loop. Queued messages are delivered between
-    // requests (their hooks already ran in `send`), and when a turn ends with
-    // messages waiting, another turn starts instead of going idle.
-    let fired = std::cell::Cell::new(session.events.len());
+    // Only new events fire hooks. Queue delivery and rotation move the cursor.
     loop {
-        let result = try_run_with_progress(
+        let fired = std::cell::Cell::new(session.events.len());
+        let reply = match try_run_with_progress(
             provider,
             settings,
             &mut session,
@@ -70,23 +67,23 @@ fn run_provider(
             },
             |session| {
                 let drained = store.drain(session);
-                // Even if drain fails after appending queued messages in
-                // memory, send already ran their hooks.
+                // Even on a failed drain, send already ran their hooks.
                 fired.set(session.events.len());
                 drained
             },
-        );
-        let reply = match result {
+            |session, events| {
+                store.rotate(session, events)?;
+                fired.set(events.len());
+                Ok(())
+            },
+        ) {
             Ok(reply) => reply,
-            Err(error) => {
-                return finish_failure(store, settings, id, fired.get(), session, error);
-            }
+            Err(error) => return finish_failure(store, settings, id, fired.get(), session, error),
         };
         let last = session.events.len() - 1;
         if !store.finish(&mut session, Status::Idle)? {
             return finish_success(settings, id, session, reply, last);
         }
-        fired.set(session.events.len());
     }
 }
 
@@ -98,9 +95,9 @@ fn command_id(args: &[String]) -> io::Result<String> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "__run requires --id"))
 }
 
-/// Performs the configured provider operation.
+/// Resolve the worker's connection, including named aliases for echo.
 fn configured_provider(
-    settings: &Settings,
+    settings: &mut Settings,
     system_prompt: String,
 ) -> io::Result<super::ClientProvider> {
     let name = settings.agent.connection.as_str();
@@ -113,6 +110,8 @@ fn configured_provider(
         .map_err(|error| io::Error::new(error.kind(), format!("connection {name}: {error}")))?;
     let client = crate::client::client_for(resolved.clone())
         .map_err(|error| io::Error::other(format!("connection {name}: {error}")))?;
+    // Echo repeats its last input, which would discard earlier work.
+    settings.agent.auto_compact &= resolved.connection.interface != "echo";
     Ok(super::ClientProvider {
         client,
         model: resolved.connection.model,

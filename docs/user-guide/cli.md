@@ -45,12 +45,11 @@ Notes:
 - `--working-dir` must resolve to an existing directory. File tools
   are confined to it and hooks run in it.
 - Statuses: `idle`, `running`, `failed` (the provider kept failing, or setup
-  was wrong — see `termination_reason`), `terminated` (token cap reached or a
+  was wrong — see `termination_reason`), `terminated` (token cap exceeded or a
   hook blocked), `cancelled` (stopped). Any finished status accepts another `send`.
-- A session's files live in `sessions/<id>/`: `metadata.json`, `events.jsonl`
-  (append-only transcript; `tail -f` it), `prompt.md`, `logs.jsonl` (worker,
-  retry and hook records), `worker.stderr.log`, and `queue.jsonl` while
-  messages wait.
+- Each session directory `sessions/<id>/` holds `metadata.json`, `events.jsonl`,
+  `prompt.md`, `logs.jsonl`, `worker.stderr.log` and, while messages wait,
+  `queue.jsonl`.
 
 Typical loop:
 
@@ -60,3 +59,17 @@ orchid send --id "$ID" -- "Fix the failing test and report what changed."
 orchid await "$ID" --timeout 900 | jq -r '.sessions[0].message'
 orchid send --id "$ID" -- "Now add a regression test."
 ```
+
+## Session history
+
+`orchid get "$ID"` reads the active `events.jsonl`. After
+[auto-compaction](configuration.md#auto-compaction) the file begins with a
+`compaction` event containing `summary` and `archive_number`, followed by
+the retained events. `--last-message` returns the latest actual assistant
+message in that file, or `null` if none remains.
+
+Each rotation preserves the complete previous file in the same directory
+as `archive-0.jsonl`, `archive-1.jsonl` and so on. Snapshots overlap.
+Use `event_id` to recognise repeats. Follow the active filename with
+`tail -F` across rotations. For an audit, inspect the files directly.
+See [how to inspect a compaction](../feat/auto-compact/how-to-inspect-a-compaction.md).

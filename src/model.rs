@@ -1,10 +1,12 @@
-//! Provides the model functionality.
+//! Session metadata, transcript events and per-request usage.
 use crate::agent::Agent;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::{collections::HashSet, io};
 use uuid::Uuid;
+
+pub(crate) const MAX_SUMMARY_BYTES: usize = 2048 * 4;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +47,9 @@ pub struct Metadata {
     pub token_prompt_hash: Option<String>,
     #[serde(default)]
     pub token_usage: TokenUsage,
+    /// Ordinary request whose input we measured before any later summary calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply_request: Option<u64>,
     pub termination_reason: Option<String>,
 }
 
@@ -78,6 +83,11 @@ pub struct Event {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
+    /// First event of a rotated transcript. Never an assistant reply.
+    Compaction {
+        archive_number: u64,
+        summary: String,
+    },
     Message {
         role: String,
         content: String,
@@ -157,8 +167,38 @@ impl Event {
     }
 }
 
+/// Archive numbers follow the active transcript even if old archives move.
+pub(crate) fn next_archive_number(first: Option<&Event>) -> io::Result<u64> {
+    match first.map(|event| &event.kind) {
+        Some(EventKind::Compaction { archive_number, .. }) => archive_number
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("archive number exhausted")),
+        _ => Ok(0),
+    }
+}
+
+/// A second summary or an invalid first one makes replay ambiguous.
+pub(crate) fn validate_compaction(events: &[Event]) -> io::Result<()> {
+    for (index, event) in events.iter().enumerate() {
+        let EventKind::Compaction { summary, .. } = &event.kind else {
+            continue;
+        };
+        if index != 0 || summary.trim().is_empty() || summary.len() > MAX_SUMMARY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid compaction event",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Session {
-    /// Performs the pending tool call ids operation.
+    pub(crate) fn next_archive_number(&self) -> io::Result<u64> {
+        next_archive_number(self.events.first())
+    }
+
+    /// Finds calls without a result so interrupted turns can be closed.
     pub fn pending_tool_call_ids(&self) -> Vec<String> {
         let completed = self
             .events
@@ -222,6 +262,7 @@ impl Session {
                 pid: None,
                 token_estimate: 0,
                 token_prompt_hash: None,
+                last_reply_request: None,
                 token_usage: TokenUsage {
                     method: "local_tokenizer".into(),
                     ..TokenUsage::default()
