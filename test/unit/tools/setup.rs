@@ -1,4 +1,4 @@
-//! Check the boundary between trusted shell setup and the Bash tool.
+//! Check the global startup file used by the Bash tool.
 use orchid::{
     agent::Agent,
     config::{Config, Settings, ENV_FILE},
@@ -8,7 +8,16 @@ use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 
 fn configured(setup: Value) -> (tempfile::TempDir, Settings, PathBuf) {
-    super::bash_tool(json!({"bash_setup":setup}))
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("config");
+    let work = base.join("work");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&work).unwrap();
+    let config = json!({"bash_setup":setup});
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let settings = super::with_tools(&root, &["bash"]);
+    (dir, settings, work)
 }
 
 #[test]
@@ -25,7 +34,7 @@ fn only_global_config_can_select_a_startup_file_and_shell() {
 }
 
 #[test]
-fn trusted_setup_can_source_other_files_without_granting_the_command_access() {
+fn setup_exports_variables_and_functions_and_keeps_the_session_working_directory() {
     let name = "tool's \"profile\" $HOME.bash";
     let (_dir, settings, work) = configured(json!({"file":name}));
     let file = settings.root.join(name);
@@ -43,18 +52,9 @@ fn trusted_setup_can_source_other_files_without_granting_the_command_access() {
     .unwrap();
     let extra = settings.root.join("extra.bash");
     fs::write(&extra, "export FROM_PROFILE='one=two\nthree'").unwrap();
-    let command = r#"
-        greet
-        echo "${PWD##*/}"
-        cat "$ORCHID_CONFIG/extra.bash" 2>/dev/null || echo denied
-        /bin/bash -c 'echo changed > "$ORCHID_CONFIG/extra.bash"' 2>/dev/null || echo denied
-    "#;
+    let command = r#"greet; echo "${PWD##*/}""#;
     let result = bash_in(&settings, command, &work).unwrap();
-    assert_eq!(result, "hello one=two\nthree\nwork\ndenied\ndenied\n");
-    assert_eq!(
-        fs::read_to_string(extra).unwrap(),
-        "export FROM_PROFILE='one=two\nthree'"
-    );
+    assert_eq!(result, "hello one=two\nthree\nwork\n");
     fs::write(file, "export FROM_PROFILE=changed").unwrap();
     assert_eq!(
         bash_in(&settings, "echo $FROM_PROFILE", &work).unwrap(),
@@ -63,7 +63,7 @@ fn trusted_setup_can_source_other_files_without_granting_the_command_access() {
 }
 
 #[test]
-fn env_bash_runs_only_after_confinement_and_receives_the_exports() {
+fn explicit_setup_replaces_env_bash_and_preserves_orchid_variables() {
     let (_dir, mut settings, work) = configured(json!({"file":"rc"}));
     settings.session = Some("original".into());
     fs::write(
@@ -73,37 +73,50 @@ fn env_bash_runs_only_after_confinement_and_receives_the_exports() {
     .unwrap();
     fs::write(
         settings.root.join(ENV_FILE),
-        r#"
-        (echo ran > "$ORCHID_CONFIG/marker") 2>/dev/null || :
-        greet() { echo "$FROM_PROFILE:$ORCHID_SESSION_ID:${ORCHID_CONFIG##*/}"; }
-        "#,
+        "echo ran > \"$ORCHID_CONFIG/marker\"",
     )
     .unwrap();
+    let probe = r#"echo "$FROM_PROFILE:$ORCHID_SESSION_ID:${ORCHID_CONFIG##*/}:${BASH_ENV-unset}""#;
     assert_eq!(
-        bash_in(&settings, "greet", &work).unwrap(),
-        "first:original:config\n"
+        bash_in(&settings, probe, &work).unwrap(),
+        "first:original:config:unset\n"
     );
     assert!(!settings.root.join("marker").exists());
 }
 
 #[test]
-fn selecting_env_bash_as_trusted_setup_does_not_source_it_twice() {
-    let (_dir, mut settings, work) = configured(json!({"file":"./env.bash"}));
+fn setup_path_can_launch_a_tool_that_reads_config_and_writes_a_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, settings, work) = configured(json!({"file":"rc"}));
+    let bin = settings.root.join("my tools");
+    fs::create_dir(&bin).unwrap();
+    let tool = bin.join("custom-cli");
     fs::write(
-        settings.root.join(ENV_FILE),
-        r#"export ORCHID_TEST_SEQUENCE="${ORCHID_TEST_SEQUENCE}x""#,
+        &tool,
+        r#"#!/bin/sh
+        cat "$HOME/.custom-cli"
+        echo updated > "$HOME/cache"
+    "#,
     )
     .unwrap();
-    let probe = r#"
-        echo "$ORCHID_TEST_SEQUENCE"
-        /bin/bash -c 'echo "$ORCHID_TEST_SEQUENCE"'
-        cat "$ORCHID_CONFIG/env.bash" 2>/dev/null || echo denied
-    "#;
-    assert_eq!(bash_in(&settings, probe, &work).unwrap(), "x\nx\ndenied\n");
-    let alias = settings.root.join("profile");
-    fs::hard_link(settings.root.join(ENV_FILE), &alias).unwrap();
-    settings.bash_setup.as_mut().unwrap().file = alias;
-    assert_eq!(bash_in(&settings, probe, &work).unwrap(), "x\nx\ndenied\n");
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(settings.root.join(".custom-cli"), "signed in\n").unwrap();
+    fs::write(
+        settings.root.join("rc"),
+        r#"
+        export HOME="$ORCHID_CONFIG"
+        export PATH="$HOME/my tools:$PATH"
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        bash_in(&settings, "custom-cli", &work).unwrap(),
+        "signed in\n"
+    );
+    assert_eq!(
+        fs::read_to_string(settings.root.join("cache")).unwrap(),
+        "updated\n"
+    );
 }
 
 #[test]
@@ -141,13 +154,50 @@ fn missing_or_failed_setup_stops_the_command_without_disclosing_output() {
 }
 
 #[test]
-fn denied_tools_and_invalid_workspaces_never_start_setup() {
+fn disabled_bash_and_missing_working_directories_never_start_setup() {
     let (_dir, mut settings, work) = configured(json!({"file":"rc"}));
     fs::write(settings.root.join("rc"), "echo ran > marker").unwrap();
-    settings.agent.workspace = Some(vec![]);
-    assert!(bash_in(&settings, "true", &work).is_err());
-    settings.agent.workspace = None;
+    assert!(bash_in(&settings, "true", &work.join("missing")).is_err());
     settings.agent.tools.clear();
     assert!(bash_in(&settings, "true", &work).is_err());
     assert!(!settings.root.join("marker").exists());
+}
+
+#[test]
+fn git_finds_the_configured_home_for_a_local_commit_and_push() {
+    if !std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let (_dir, settings, work) = configured(json!({"file":"setup"}));
+    let identity = "[user]\n name = Orchid Test\n email = test@example.invalid\n";
+    fs::write(settings.root.join(".gitconfig"), identity).unwrap();
+    let setup = r#"
+        export HOME="$ORCHID_CONFIG" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+        unset GIT_DIR GIT_WORK_TREE GIT_CONFIG_GLOBAL GIT_INDEX_FILE
+        unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+    "#;
+    fs::write(settings.root.join("setup"), setup).unwrap();
+    let script = r#"
+        set -e
+        git init --template= -q -b main repo
+        git init --template= -q -b main --bare origin.git
+        cd repo
+        git remote add origin ../origin.git
+        echo test > file
+        git add file
+        git commit -qm initial
+        git status -sb -uall
+        git remote
+        git diff HEAD --stat
+        git log -1 --format=%an
+        git push -q origin main
+        test "$(git rev-parse HEAD)" = "$(git --git-dir=../origin.git rev-parse main)"
+        echo verified
+    "#;
+    let result = bash_in(&settings, script, &work).unwrap();
+    assert_eq!(result, "## main\norigin\nOrchid Test\nverified\n");
 }

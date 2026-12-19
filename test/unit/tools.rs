@@ -1,11 +1,7 @@
 use orchid::config::{init, Settings};
 use serde_json::Value;
-use std::{fs, io, path::PathBuf};
+use std::io;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[path = "tools/path.rs"]
-mod path;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "tools/setup.rs"]
 mod setup;
 #[path = "tools/workspace.rs"]
@@ -24,18 +20,6 @@ fn with_tools(dir: &std::path::Path, tools: &[&str]) -> Settings {
     let mut settings = Settings::load(dir).unwrap();
     settings.agent.tools = tools.iter().map(|tool| tool.to_string()).collect();
     settings
-}
-
-fn bash_tool(config: Value) -> (tempfile::TempDir, Settings, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
-    let root = base.join("config");
-    let work = base.join("work");
-    fs::create_dir(&root).unwrap();
-    fs::create_dir(&work).unwrap();
-    fs::write(root.join("config.json"), config.to_string()).unwrap();
-    let settings = with_tools(&root, &["bash"]);
-    (dir, settings, work)
 }
 
 #[test]

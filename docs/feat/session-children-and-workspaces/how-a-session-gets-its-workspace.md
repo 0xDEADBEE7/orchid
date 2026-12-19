@@ -6,16 +6,16 @@ type: knowledge
 
 # How a session gets its workspace
 
-A worker needs a project checkout and a shared directory of notes.
-Define the extra directory in `agents/worker.json` and choose the
-checkout when creating the session.
+A worker needs file access to a project checkout and a shared directory
+of notes. Define the extra directory in `agents/worker.json` and choose
+the checkout when creating the session.
 
 ```json
 {
   "prompt": "default",
   "connection": "codex",
   "workspace": ["~/.config/scribble/"],
-  "tools": ["bash", "fs_read", "fs_edit"],
+  "tools": ["fs_read", "fs_edit"],
   "max_tokens": 120000
 }
 ```
@@ -73,9 +73,10 @@ config root when an agent needs to operate Orchid itself.
 - A running worker keeps its current snapshot. The next worker sees the
   changes. Stop the current worker first if access should end immediately.
 
-At tool execution time `metadata.agent.workspace` is the source of
-directory grants. An explicitly empty **saved** list grants no directories.
-The working directory alone does not restore a removed grant.
+The file tools use `metadata.agent.workspace` to check paths. An explicitly
+empty **saved** list grants no directories. The working directory alone
+does not restore a removed grant. Enabling [Bash](where-tools-can-operate.md#bash)
+allows commands to access files anywhere the worker can.
 
 ## Related
 

@@ -6,6 +6,8 @@ use crate::{
 use serde_json::Value;
 use std::{io, path::Path};
 
+mod bash;
+
 /// Largest tool output, in characters, kept in a session or sent to a model.
 const MAX_OUTPUT: usize = 50_000;
 
@@ -150,34 +152,15 @@ fn apply_edit(content: &mut String, edit: &Value) -> io::Result<()> {
     Ok(())
 }
 
-/// Runs a shell command in a working directory.
+/// Runs Bash with the worker's permissions from the session's working directory.
 pub fn bash_in(settings: &Settings, command: &str, working_dir: &Path) -> io::Result<Value> {
-    bash(
-        settings,
-        command,
-        &Workspace::new(&settings.agent, working_dir),
-    )
-}
-
-pub(crate) fn bash(
-    settings: &Settings,
-    command: &str,
-    workspace: &Workspace<'_>,
-) -> io::Result<Value> {
     require(settings, "bash")?;
-    let output = workspace::command(settings, workspace)?
+    let output = bash::command(settings, working_dir)?
         .arg("-c")
         .arg(command)
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    #[cfg(target_os = "macos")]
-    if !output.status.success() && stderr.starts_with("sandbox-exec:") {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            stderr.trim().to_owned(),
-        ));
-    }
     Ok(Value::String(format!("{stdout}{stderr}")))
 }
 

@@ -65,13 +65,13 @@ fn invoke(settings: &Settings, session: &Session, name: &str, input: &Value) -> 
         let message = format!("tool arguments must be a JSON object, got: {input}");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     }
-    let workspace =
-        crate::workspace::Workspace::new(&session.metadata.agent, working_dir(settings, session));
+    let dir = working_dir(settings, session);
+    let workspace = crate::workspace::Workspace::new(&session.metadata.agent, dir);
     match name {
-        "bash" => crate::tools::bash(
+        "bash" => crate::tools::bash_in(
             settings,
             input.get("cmd").and_then(Value::as_str).unwrap_or_default(),
-            &workspace,
+            dir,
         ),
         "fs_read" => crate::tools::read(settings, &paths(input), &workspace),
         "fs_edit" => crate::tools::edit(

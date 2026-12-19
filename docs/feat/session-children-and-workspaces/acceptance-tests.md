@@ -6,10 +6,8 @@ type: knowledge
 
 # Acceptance tests for children and workspaces
 
-Run `make check` from the repository root. The shell tests require a host
-that permits Orchid to apply its own filesystem rules. Use temporary
-config roots and the built-in `echo` connection to check the CLI without
-sending a request to a provider.
+Run `make check` from the repository root. Use temporary config roots and
+the built-in `echo` connection to check the CLI without contacting a provider.
 
 ## Sessions and notifications
 
@@ -35,13 +33,14 @@ sending a request to a provider.
 | Move the working directory | The automatic grant moves. Explicit roots stay. |
 | Edit the source agent, then reapply it | Existing sessions keep their snapshot until reapplication. Reapplying includes the session's working directory. |
 | Read a mixed batch or create a file through a link | Each target is checked. Links into another allowed root work. Links outside and broken links fail. |
-| Remove the working directory from the saved roots | A file tool can still use another allowed absolute path. Bash cannot start in a directory outside the workspace. |
-| Read or redirect through a Bash subprocess | Files in both allowed roots work. Out-of-workspace user files remain unreadable and unchanged. |
-| Try a host without a supported shell sandbox | The Bash command fails before it can run unrestricted. |
+| Remove the working directory from the saved roots | File tools can still use another allowed absolute path. Bash starts in the session's working directory. |
+| Read or redirect through a Bash subprocess | Commands can read and write temporary files outside the workspace with the worker's permissions. |
+| Configure a global startup file | Bash sees the exported environment and can run a program that uses its own config and cache. |
 
 ## Related
 
 - [Registry tests](../../../test/unit/store/registry.rs)
 - [Workspace tests](../../../test/unit/tools/workspace.rs)
+- [Shell setup tests](../../../test/unit/tools/setup.rs)
 - [CLI workspace tests](../../../test/cli/workspace.rs)
 - [Feature index](README.md)

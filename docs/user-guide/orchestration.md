@@ -24,11 +24,10 @@ even when the status is unchanged. The child records the same counter in
 ## Chatting with an orchestrator (background sub-agents)
 
 An orchestrator with the `bash` tool can start workers itself and keep
-talking to you while they run. A command launched this way inherits the
-shell's [workspace limits](../feat/session-children-and-workspaces/where-tools-can-operate.md).
-The CLI needs access to its config root and session files. For separate
-workspaces or a child that needs its own Bash sandbox on macOS, start
-workers from an external script and link them with `--parent`.
+talking to you while they run. Bash commands inherit the worker's
+permissions. Give each child its own working directory with
+`--working-dir`. Each child's [file tools](../feat/session-children-and-workspaces/where-tools-can-operate.md)
+use that session's workspace.
 
 1. It creates a worker session and sends it a task. `send` returns immediately.
    Inside a session's tools, `$ORCHID_BIN`, `ORCHID_CONFIG` and

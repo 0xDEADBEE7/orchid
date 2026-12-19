@@ -29,15 +29,13 @@ after the locks are released.
 
 Workers read the agent and prompt under one shared lock. They release it
 before contacting the provider and use the same prompt for requests and
-token estimates throughout the worker's lifetime. Tool dispatch uses the
-worker's snapshot of [`agent.workspace`](user-guide/configuration.md#workspace).
-Orchid checks resolved file paths and applies filesystem rules to Bash and
-its descendants. The optional global [`bash_setup`](user-guide/configuration.md#trusted-setup-before-the-sandbox)
-runs separately with the worker's permissions. It supplies the environment
-for the confined shell and never receives the model's command. Before each
-call the launcher grants read and execute access to [programs on the resulting
-`PATH` and global `bash_read_only` entries](user-guide/configuration.md#programs-on-path-and-read-only-files).
-Hooks run separately as trusted scripts.
+token estimates throughout the worker's lifetime. The file tools check
+resolved paths against the worker's snapshot of
+[`agent.workspace`](user-guide/configuration.md#workspace).
+Bash commands and hooks run with the worker's permissions from the
+session's working directory. The optional global
+[`bash_setup`](user-guide/configuration.md#global-startup-file) supplies the
+environment for Bash commands. Hooks keep their own startup behavior.
 
 ## Auto-compaction
 
@@ -96,5 +94,5 @@ become a `failure` (or `termination`) event with the reason in
 | `src/provider/` | turn loop, retries, tool dispatch, worker, history selection in `compact.rs`, token accounting in `usage.rs` |
 | `src/client/` | OpenAI-compatible chat and Codex Responses clients, shared error classification, HTTP/TLS setup (`http.rs`: CA bundle) |
 | `src/hooks.rs` | hook execution and the exit-2 rule |
-| `src/tools.rs` | `bash`, `fs_read`, `fs_edit`, output cap |
-| `src/workspace.rs`, `src/workspace/` | workspace roots, file opens and shell filesystem rules |
+| `src/tools.rs`, `src/tools/bash.rs` | `bash`, shell setup, `fs_read`, `fs_edit`, output cap |
+| `src/workspace.rs`, `src/workspace/` | workspace roots and file opens |

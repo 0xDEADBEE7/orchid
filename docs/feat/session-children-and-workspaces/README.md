@@ -8,7 +8,7 @@ type: index
 
 An orchestrator can check every direct child's status in one read of
 its own metadata. A child can also send a report without starting another
-turn. Each session has its own list of directories for tool access.
+turn. Each session has its own list of directories for the file tools.
 
 ## Child sessions
 

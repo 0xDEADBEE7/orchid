@@ -34,25 +34,20 @@ fn open(path: &Path, write: bool) -> io::Result<File> {
 
 #[cfg(target_os = "linux")]
 fn open(path: &Path, write: bool) -> io::Result<File> {
-    let flags = if write {
-        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC
-    } else {
-        libc::O_RDONLY
-    };
-    open_without_links(path, flags, if write { 0o666 } else { 0 })
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn open_without_links(path: &Path, flags: i32, mode: u64) -> io::Result<File> {
     use linux_raw_sys::general::{open_how, RESOLVE_NO_SYMLINKS};
     use std::{
         ffi::CString,
         os::{fd::FromRawFd, unix::ffi::OsStrExt},
     };
     let path = CString::new(path.as_os_str().as_bytes())?;
+    let flags = if write {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC
+    } else {
+        libc::O_RDONLY
+    };
     let options = open_how {
         flags: (flags | libc::O_CLOEXEC) as u64,
-        mode,
+        mode: if write { 0o666 } else { 0 },
         resolve: RESOLVE_NO_SYMLINKS.into(),
     };
     // SAFETY: both pointers remain valid for the syscall. On success openat2

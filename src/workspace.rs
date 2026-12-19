@@ -2,15 +2,12 @@
 //! absolute paths are authoritative, even if a symlink or agent file changed.
 use crate::{agent::Agent, Metadata};
 use std::{
-    borrow::Cow,
     env, io,
     path::{Path, PathBuf},
 };
 
 mod open;
 pub(crate) use open::{read, write};
-mod shell;
-pub(crate) use shell::command;
 
 impl Agent {
     pub(crate) fn resolve_workspace(&mut self, root: &Path) -> io::Result<()> {
@@ -42,7 +39,7 @@ fn canonical_dir(input: &Path, root: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn expand_home(input: &Path, base: &Path) -> io::Result<PathBuf> {
+pub(crate) fn expand_home(input: &Path, base: &Path) -> io::Result<PathBuf> {
     if let Ok(suffix) = input.strip_prefix("~") {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
@@ -77,7 +74,7 @@ impl Metadata {
 /// Relative paths start at base. Only the snapshot grants access, including
 /// when an owner has edited the roots to remove the original base.
 pub(crate) struct Workspace<'a> {
-    pub base: &'a Path,
+    base: &'a Path,
     roots: Option<&'a [PathBuf]>,
 }
 
@@ -89,17 +86,16 @@ impl<'a> Workspace<'a> {
         }
     }
 
-    pub fn roots(&self) -> io::Result<Cow<'_, [PathBuf]>> {
-        match self.roots {
+    fn check(&self, resolved: &Path) -> io::Result<()> {
+        let allowed = match self.roots {
             // Library callers and older sessions without a snapshot.
-            None => Ok(Cow::Owned(vec![self.base.canonicalize()?])),
-            Some(roots) if roots.iter().all(|root| root.is_absolute()) => Ok(Cow::Borrowed(roots)),
-            Some(_) => Err(invalid("session workspace paths must be absolute")),
-        }
-    }
-
-    pub fn check(&self, resolved: &Path) -> io::Result<()> {
-        if self.roots()?.iter().any(|root| resolved.starts_with(root)) {
+            None => resolved.starts_with(self.base.canonicalize()?),
+            Some(roots) if roots.iter().all(|root| root.is_absolute()) => {
+                roots.iter().any(|root| resolved.starts_with(root))
+            }
+            Some(_) => return Err(invalid("session workspace paths must be absolute")),
+        };
+        if allowed {
             Ok(())
         } else {
             Err(invalid("path is outside the session workspace"))

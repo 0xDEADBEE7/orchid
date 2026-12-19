@@ -1,4 +1,4 @@
-//! Check that all tool paths use the same session grants.
+//! Workspace grants apply to file tools. Bash uses the worker's permissions.
 use super::with_tools;
 use orchid::{config::Settings, provider::dispatch, tools, EventKind, Session};
 use serde_json::json;
@@ -89,7 +89,7 @@ fn edits_refuse_a_workspace_hard_link_to_the_config_ca_bundle() {
 }
 
 #[test]
-fn dispatch_treats_session_roots_as_authoritative_even_if_the_base_is_removed() {
+fn dispatch_limits_only_file_tools_when_the_base_is_removed_from_the_workspace() {
     let (_dir, settings, work, shared) = workspace();
     let mut session = Session::new(
         None,
@@ -106,7 +106,7 @@ fn dispatch_treats_session_roots_as_authoritative_even_if_the_base_is_removed() 
             "fs_edit".into(),
             json!({"path":"created","edits":[{"old_string":"","new_string":"new"}]}),
         ),
-        ("bash".into(), json!({"cmd":"echo outside > created"})),
+        ("bash".into(), json!({"cmd":"echo shell > from-bash"})),
     ];
     dispatch::execute(&settings, &mut session, calls, &mut |_| None).unwrap();
     let results = session
@@ -118,10 +118,15 @@ fn dispatch_treats_session_roots_as_authoritative_even_if_the_base_is_removed() 
         })
         .collect::<Vec<_>>();
     assert_eq!(results[0]["shared/sub/file"], "allowed");
-    for result in [&results[0]["sub/file"], results[1], results[2]] {
+    for result in [&results[0]["sub/file"], results[1]] {
         assert!(result["error"].as_str().unwrap().contains("workspace"));
     }
     assert!(!work.join("created").exists());
+    assert_eq!(results[2], "");
+    assert_eq!(
+        fs::read_to_string(work.join("from-bash")).unwrap(),
+        "shell\n"
+    );
 }
 
 #[test]
@@ -130,38 +135,26 @@ fn empty_and_retargeted_workspaces_do_not_grant_the_base_or_link_target() {
     fs::rename(&shared, shared.with_file_name("moved")).unwrap();
     symlink(work.join("../work-other"), &shared).unwrap();
     assert!(tools::read_from(&settings, &["shared/secret".into()], &work).is_err());
-    assert!(tools::bash_in(&settings, "cat shared/secret", &work).is_err());
     settings.agent.workspace = Some(vec![]);
     assert!(tools::read_from(&settings, &["sub/file".into()], &work).is_err());
-    assert!(tools::bash_in(&settings, "echo ran", &work).is_err());
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn bash_children_and_redirections_are_confined_to_the_same_roots() {
-    let (_dir, settings, work, shared) = workspace();
-    let command = r#"
-        cat sub/file
-        /bin/bash -c 'cat shared/sub/file; echo child > shared/sub/new'
-        cat ../work-other/secret 2>/dev/null || echo denied
-        /bin/bash -c 'cat shared/file-link' 2>/dev/null || echo denied
-        (printf leaked > shared/escape/new) 2>/dev/null || echo denied
-        (printf leaked > ../work-other/secret) 2>/dev/null || echo denied
-        (cd .. && cat work-other/secret) 2>/dev/null || echo denied
-        cat "$ORCHID_CONFIG/config.json" 2>/dev/null || echo denied
+fn bash_and_its_children_can_read_and_write_outside_the_file_workspace() {
+    let (_dir, mut settings, work, _shared) = workspace();
+    settings.agent.workspace = Some(vec![]);
+    let cmd = r#"
+        cat shared/file-link
+        /bin/bash -c 'echo child > ../work-other/new'
+        echo parent >> ../work-other/new
     "#;
-    let result = tools::bash_in(&settings, command, &work).unwrap();
-    let output = result.as_str().unwrap();
-    assert!(!output.contains("private-data"), "{output}");
-    assert!(output.starts_with("allowedallowed"), "{output}");
-    assert_eq!(output.matches("denied").count(), 6, "{output}");
     assert_eq!(
-        fs::read_to_string(shared.join("sub/new")).unwrap(),
-        "child\n"
-    );
-    assert!(!work.join("../work-other/new").exists());
-    assert_eq!(
-        fs::read_to_string(work.join("../work-other/secret")).unwrap(),
+        tools::bash_in(&settings, cmd, &work).unwrap(),
         "private-data"
     );
+    assert_eq!(
+        fs::read_to_string(work.join("../work-other/new")).unwrap(),
+        "child\nparent\n"
+    );
+    assert!(tools::read_from(&settings, &["../work-other/new".into()], &work).is_err());
 }

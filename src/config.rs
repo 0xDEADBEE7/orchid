@@ -27,12 +27,9 @@ pub enum Credential {
 pub struct Config {
     #[serde(default)]
     pub log_level: Option<String>,
-    /// Trusted shell setup for the Bash tool, before workspace confinement.
+    /// Optional startup file for every agent's Bash tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bash_setup: Option<BashSetup>,
-    /// Additional files and directories the Bash tool can read.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bash_read_only: Vec<PathBuf>,
     /// Hooks that run for every agent.
     #[serde(default)]
     pub hooks: HookMap,
@@ -57,8 +54,7 @@ pub enum SetupShell {
     Zsh,
 }
 
-/// Optional BASH_ENV for Bash commands and hooks ([`Settings::child_env`]).
-/// The tool skips a second load when this file is also the trusted setup.
+/// BASH_ENV for Bash hooks and commands without an explicit bash_setup.
 pub const ENV_FILE: &str = "env.bash";
 
 /// Hook scripts by event name, run in order.
@@ -97,7 +93,6 @@ pub struct Settings {
     pub log_level: String,
     /// Global setup from config.json, never copied into a session's agent.
     pub bash_setup: Option<BashSetup>,
-    pub bash_read_only: Vec<PathBuf>,
     /// Global hooks from config.json.
     pub hooks: HookMap,
     /// The agent in effect: the default agent, or a session's own copy.
@@ -131,23 +126,24 @@ impl Settings {
         global.chain(self.agent.hooks.get(event).into_iter().flatten())
     }
 
-    /// Environment for tool commands and hooks, so they can call back into
-    /// orchid (`$ORCHID_BIN`) for the right configuration and session. With an
-    /// [`ENV_FILE`] in the root, `BASH_ENV` names it, so bash runs it before a
-    /// command or a bash script: the user's shell setup, as a bashrc gives a
-    /// terminal. It's looked for each time, so a new or changed file counts
-    /// from the next command.
+    /// Hooks and Bash commands without explicit setup use the current env.bash.
     pub fn child_env(&self) -> Vec<(&'static str, std::ffi::OsString)> {
+        let mut env = self.orchid_env();
+        let setup = self.root.join(ENV_FILE);
+        if setup.is_file() {
+            env.push(("BASH_ENV", setup.into_os_string()));
+        }
+        env
+    }
+
+    /// Point child commands back at this Orchid configuration and session.
+    pub(crate) fn orchid_env(&self) -> Vec<(&'static str, std::ffi::OsString)> {
         let mut env = vec![("ORCHID_CONFIG", self.root.clone().into_os_string())];
         if let Ok(bin) = std::env::current_exe() {
             env.push(("ORCHID_BIN", bin.into_os_string()));
         }
         if let Some(id) = &self.session {
             env.push(("ORCHID_SESSION_ID", id.into()));
-        }
-        let setup = self.root.join(ENV_FILE);
-        if setup.is_file() {
-            env.push(("BASH_ENV", setup.into_os_string()));
         }
         env
     }
@@ -192,7 +188,6 @@ impl Settings {
             root,
             log_level: config.log_level.unwrap_or_else(|| "info".into()),
             bash_setup: config.bash_setup,
-            bash_read_only: config.bash_read_only,
             hooks: config.hooks,
             session: None,
         })

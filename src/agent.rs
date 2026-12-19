@@ -13,8 +13,8 @@ pub struct Agent {
     /// Connection name (`connections/<name>.json`, or the built-in `echo`).
     #[serde(default)]
     pub connection: String,
-    /// Configured directories, resolved and combined with the working
-    /// directory when copied into a session. None denotes a legacy snapshot.
+    /// File tool roots, resolved and combined with the working directory
+    /// when copied into a session. None denotes a legacy snapshot.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

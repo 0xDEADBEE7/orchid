@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 pub fn tools(enabled: &[String]) -> Vec<Value> {
     enabled.iter().filter_map(|name| {
         let (description, properties) = match name.as_str() {
-            "bash" => ("Run a shell command in the session workspace.", json!({"cmd":{"type":"string"}})),
+            "bash" => ("Run a Bash command from the session's working directory with the worker's permissions.", json!({"cmd":{"type":"string"}})),
             "fs_read" => ("Read files in the session workspace. Use absolute paths or paths relative to the working directory.", json!({"paths":{"type":"array","items":{"type":"string"}}})),
             "fs_edit" => (
                 "Apply edits to one file in order. Each old_string must match exactly once unless replace_all is true; use a distinctive surrounding snippet for reliable edits.",

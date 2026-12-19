@@ -2,8 +2,8 @@
 
 Hooks are trusted scripts that run on session events. They can block a
 tool call or add context. Orchid applies [workspace rules](configuration.md#workspace)
-to model tools separately. A hook can access files outside the session's
-workspace if its process has permission.
+to `fs_read` and `fs_edit`. Hooks and Bash commands run with the worker's
+permissions.
 
 ```json
 {"hooks": {"on-tool-call": [{"script": "hooks/guard.sh", "timeout": 10}]}}
@@ -66,11 +66,10 @@ The envelope's `version` describes the hook format. The child's
 Hooks receive `ORCHID_CONFIG`, `ORCHID_SESSION_ID`,
 `ORCHID_HOOK_EVENT`, `ORCHID_HOOK_DEPTH`, and `BASH_ENV` when the root has an
 `env.bash`, which a Bash hook runs first. The global
-[`bash_setup`](configuration.md#trusted-setup-before-the-sandbox) and
-[`bash_read_only`](configuration.md#programs-on-path-and-read-only-files)
-settings only affect the Bash tool. Hooks run in the session's working
+[`bash_setup`](configuration.md#global-startup-file) setting only
+affects the Bash tool. Hooks run in the session's working
 directory (the config root if none). Script paths are relative to the config
-root; a bare name not found there is looked up on `PATH`.
+root. A bare name missing there is looked up on `PATH`.
 
 ## Results
 
@@ -136,7 +135,8 @@ for path in $paths; do
 done
 ```
 
-Refuse destructive shell commands:
+This example blocks two literal command patterns. A string check cannot
+restrict what a shell or its subprocesses can do in general.
 
 ```bash
 #!/bin/bash
