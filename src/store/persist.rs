@@ -6,6 +6,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Reserve the ID exclusively. Until the first save publishes metadata, no
+/// other store operation can load this session. Release the ID on failure.
+pub(super) fn create(dir: &Path, save: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fs::create_dir(dir)?;
+    let initialize = || {
+        let _lock = super::SessionLock::acquire(dir)?;
+        fs::File::create_new(dir.join("logs.jsonl"))?;
+        fs::File::create_new(dir.join("events.jsonl"))?;
+        save()
+    };
+    initialize().inspect_err(|_| {
+        for name in ["prompt.md", "events.jsonl", "logs.jsonl", ".flock"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_dir(dir);
+    })
+}
+
 /// Stage both replacements before extending the transcript. If a later step
 /// fails, undo just the new bytes and restore the old prompt.
 pub(super) fn save(dir: &Path, session: &Session, prompt: Option<&str>) -> io::Result<()> {
@@ -137,4 +155,36 @@ fn append<T: serde::Serialize>(
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    #[test]
+    fn failed_initial_save_releases_only_the_new_session_id() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path()).unwrap();
+        let session = Session::new(None, None, None);
+        let id = &session.metadata.id;
+        let dir = store.path(id);
+        let result = create(&dir, || {
+            assert!(dir.join("events.jsonl").exists());
+            Err(io::Error::other("initial save failed"))
+        });
+        assert!(result.is_err());
+        assert!(!dir.exists());
+        store.create_with_prompt(&session, "first").unwrap();
+        assert_eq!(
+            store
+                .create_with_prompt(&session, "second")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let (loaded, prompt) = store.load_for_worker(id).unwrap();
+        assert_eq!(loaded, session);
+        assert_eq!(prompt.unwrap(), "first");
+    }
 }

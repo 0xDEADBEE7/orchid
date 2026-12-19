@@ -45,12 +45,12 @@ pub(super) fn try_run_with_progress(
 ) -> io::Result<String> {
     loop {
         inbox(session)?;
-        enforce_token_limit(session, settings)?;
+        enforce_token_limit(session, settings, provider)?;
         check(progress(session))?;
         let (answer, usage, calls) = collect(stream_with_retries(provider, settings, session)?);
         let input = match usage.as_ref() {
             Some(tokens) => tokens.input,
-            None => estimate_request_tokens(&session.events, &settings.prompt()?),
+            None => estimate_input(session, settings, provider)?,
         };
         session.metadata.token_estimate = input;
         record_usage(session, usage, input);
@@ -131,9 +131,27 @@ fn estimate_request_tokens(events: &[Event], system_prompt: &str) -> u32 {
         .min(u32::MAX as usize) as u32
 }
 
+/// Count the prompt actually sent, even if another command changed the agent
+/// on disk after the worker started.
+fn estimate_input(
+    session: &Session,
+    settings: &Settings,
+    provider: &dyn Provider,
+) -> io::Result<u32> {
+    let prompt = match provider.system_prompt() {
+        Some(text) => text,
+        None => &settings.prompt()?,
+    };
+    Ok(estimate_request_tokens(&session.events, prompt))
+}
+
 /// Events appended after the last provider measurement carry that request's
 /// count. Only those messages need adding to the measured context.
-fn pending_input(session: &Session, settings: &Settings) -> io::Result<u64> {
+fn pending_input(
+    session: &Session,
+    settings: &Settings,
+    provider: &dyn Provider,
+) -> io::Result<u64> {
     let usage = &session.metadata.token_usage;
     if usage.method == "provider_reported" && usage.requests > 0 {
         let start = session
@@ -142,14 +160,15 @@ fn pending_input(session: &Session, settings: &Settings) -> io::Result<u64> {
         let added = estimate_request_tokens(&session.events[start..], "");
         return Ok(u64::from(usage.marginal_input) + u64::from(added));
     }
-    Ok(u64::from(estimate_request_tokens(
-        &session.events,
-        &settings.prompt()?,
-    )))
+    estimate_input(session, settings, provider).map(u64::from)
 }
 
 /// Guard the next request without changing the usage of the last completed one.
-fn enforce_token_limit(session: &mut Session, settings: &Settings) -> io::Result<()> {
+fn enforce_token_limit(
+    session: &mut Session,
+    settings: &Settings,
+    provider: &dyn Provider,
+) -> io::Result<()> {
     let Some(limit) = settings
         .agent
         .max_tokens
@@ -159,7 +178,7 @@ fn enforce_token_limit(session: &mut Session, settings: &Settings) -> io::Result
     };
     let mut input = u64::from(session.metadata.token_estimate);
     if input <= limit {
-        input = pending_input(session, settings)?;
+        input = pending_input(session, settings, provider)?;
     }
     if input <= limit {
         return Ok(());

@@ -5,49 +5,43 @@ use crate::model::{Event, EventKind, Session, Status};
 use serde_json::json;
 use std::io;
 
-/// Performs the run command operation.
+/// Capture the agent and prompt together, then release the lock before
+/// resolving credentials or calling a provider.
 pub fn run_command(
     store: &crate::store::Store,
     settings: &Settings,
     args: &[String],
 ) -> io::Result<String> {
     let id = command_id(args)?;
-    let mut session = load_session(store, settings, &id)?;
+    let (mut session, prompt) = load_session(store, settings, &id)?;
     session.metadata.pid = Some(std::process::id());
-    let settings = settings.for_session(&session);
-    run_session(store, &settings, &id, session)
+    let settings = &settings.for_session(&session);
+    // Record setup failures so the session does not stay marked running.
+    let provider = match prompt.and_then(|text| configured_provider(settings, text)) {
+        Ok(provider) => provider,
+        Err(error) => {
+            return finish_failure(store, settings, &id, session.events.len(), session, error)
+        }
+    };
+    run_provider(store, settings, &id, session, &provider)
 }
 
-/// Performs the load session operation.
-fn load_session(store: &crate::store::Store, settings: &Settings, id: &str) -> io::Result<Session> {
+/// Log failures that prevent loading the worker's session.
+fn load_session(
+    store: &crate::store::Store,
+    settings: &Settings,
+    id: &str,
+) -> io::Result<(Session, io::Result<String>)> {
     settings.log(
         id,
         "info",
         "worker started",
         json!({"pid": std::process::id()}),
     );
-    store.load(id).inspect_err(|error| {
+    store.load_for_worker(id).inspect_err(|error| {
         let fields = json!({"error": error.to_string()});
         settings.log(id, "error", "worker failed to load session", fields);
     })
-}
-
-/// Performs the run session operation.
-fn run_session(
-    store: &crate::store::Store,
-    settings: &Settings,
-    id: &str,
-    session: Session,
-) -> io::Result<String> {
-    // Setup errors (missing connection, credential, unsupported interface) end the
-    // turn as a recorded failure instead of leaving the session marked running.
-    let provider = match configured_provider(settings) {
-        Ok(provider) => provider,
-        Err(error) => {
-            return finish_failure(store, settings, id, session.events.len(), session, error)
-        }
-    };
-    run_provider(store, settings, id, session, &provider)
 }
 
 /// Performs the run provider operation.
@@ -105,7 +99,10 @@ fn command_id(args: &[String]) -> io::Result<String> {
 }
 
 /// Performs the configured provider operation.
-fn configured_provider(settings: &Settings) -> io::Result<super::ClientProvider> {
+fn configured_provider(
+    settings: &Settings,
+    system_prompt: String,
+) -> io::Result<super::ClientProvider> {
     let name = settings.agent.connection.as_str();
     if name.is_empty() {
         let hint = "no connection configured: set the agent's \"connection\"";
@@ -119,7 +116,7 @@ fn configured_provider(settings: &Settings) -> io::Result<super::ClientProvider>
     Ok(super::ClientProvider {
         client,
         model: resolved.connection.model,
-        system_prompt: settings.prompt()?,
+        system_prompt,
         tools: settings.agent.tools.clone(),
         params: resolved.params.into_iter().collect(),
     })

@@ -97,6 +97,58 @@ fn token_threshold_stops_before_provider_request() {
 }
 
 #[test]
+fn unreadable_prompt_records_a_failure_and_releases_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let settings = Settings::load(dir.path()).unwrap();
+    let store = orchid::Store::new(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    session.metadata.agent.connection = "echo".into();
+    let id = &session.metadata.id;
+    store.create(&session).unwrap();
+    store
+        .deliver(id, Session::message("user", "hi".into()), true)
+        .unwrap();
+    std::fs::remove_file(dir.path().join("sessions").join(id).join("prompt.md")).unwrap();
+    let args = ["--id".into(), id.clone()];
+    let error = orchid::provider::command(&store, &settings, &args).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let failed = store.load(id).unwrap();
+    assert_eq!(failed.metadata.status, orchid::Status::Failed);
+    assert_eq!(failed.metadata.pid, None);
+    assert!(matches!(
+        failed.events.last().unwrap().kind,
+        EventKind::Failure { .. }
+    ));
+}
+
+#[test]
+fn token_estimates_use_the_same_prompt_as_the_running_client() {
+    let dir = tempfile::tempdir().unwrap();
+    orchid::config::init(dir.path()).unwrap();
+    let store = orchid::Store::new(dir.path()).unwrap();
+    let mut session = Session::new(None, None, None);
+    session.metadata.agent.max_tokens = Some(100);
+    session.append(Session::message("user", "hello".into()));
+    store.create_with_prompt(&session, "original").unwrap();
+    let settings = Settings::load(dir.path()).unwrap().for_session(&session);
+    let provider = orchid::provider::ClientProvider {
+        client: Box::new(orchid::client::EchoClient),
+        system_prompt: settings.prompt().unwrap(),
+        model: String::new(),
+        tools: vec![],
+        params: Default::default(),
+    };
+    store
+        .update_with_prompt(&session.metadata.id, &"x".repeat(800), |s| {
+            s.metadata.agent_name = Some("other".into());
+        })
+        .unwrap();
+    assert_eq!(run(&provider, &settings, &mut session).unwrap(), "hello");
+    assert!(session.metadata.token_estimate < 100);
+}
+
+#[test]
 fn token_limit_checks_the_pending_message_before_the_first_request() {
     let dir = tempfile::tempdir().unwrap();
     orchid::config::init(dir.path()).unwrap();

@@ -12,6 +12,11 @@ pub use defs::tools as tool_definitions;
 pub use lifecycle::{run, run_with_progress};
 
 pub trait Provider {
+    /// Providers that keep their own prompt expose it for token estimates.
+    fn system_prompt(&self) -> Option<&str> {
+        None
+    }
+
     /// Requests the next reply for the session's transcript.
     fn stream(&self, session: &Session) -> io::Result<Vec<StreamEvent>>;
 }
@@ -33,6 +38,10 @@ pub struct ClientProvider {
     pub params: serde_json::Map<String, Value>,
 }
 impl Provider for ClientProvider {
+    fn system_prompt(&self) -> Option<&str> {
+        Some(&self.system_prompt)
+    }
+
     /// Streams events for a request.
     fn stream(&self, session: &Session) -> io::Result<Vec<StreamEvent>> {
         let messages = messages(&session.events);

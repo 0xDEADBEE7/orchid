@@ -46,8 +46,10 @@ For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
 field `agent`, prompt text in `prompt.md`); editing an agent later affects new
 sessions only. Override the connection per session with
 `orchid create --agent worker --connection codex-sol`. Re-copy an agent into an
-existing session with `orchid session <id> --agent <name>`. To raise one
-session's limit, edit `agent.max_tokens` in its `metadata.json`.
+existing session with `orchid session <id> --agent <name>`. A running worker
+keeps its current agent and prompt, including for queued messages. The next
+worker picks up the change. To raise one session's limit, edit
+`agent.max_tokens` in its `metadata.json`.
 
 ## Connections
 

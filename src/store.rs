@@ -33,26 +33,35 @@ impl Store {
         self.create_with_prompt(session, "")
     }
 
-    /// Performs the create with prompt operation.
+    /// Publish metadata only once the new session's files are ready.
     pub fn create_with_prompt(&self, session: &Session, prompt: &str) -> io::Result<()> {
         let dir = self.path(&session.metadata.id);
-        fs::create_dir(&dir)?;
-        let _lock = SessionLock::acquire(&dir)?;
-        fs::File::create_new(dir.join("logs.jsonl"))?;
-        fs::File::create_new(dir.join("events.jsonl"))?;
-        persist::save(&dir, session, Some(prompt))
+        persist::create(&dir, || persist::save(&dir, session, Some(prompt)))
     }
 
-    /// Read metadata and events from the same save. Older sessions may
-    /// have no lock file yet, so allow read-only access until the first write.
+    /// Read metadata and events from the same save.
     pub fn load(&self, id: &str) -> io::Result<Session> {
+        let _lock = self.read_lock(id)?;
+        self.load_unlocked(id)
+    }
+
+    /// Keep the worker's prompt and agent together. Return a prompt read
+    /// error separately so the worker can still record a failed turn.
+    pub(crate) fn load_for_worker(&self, id: &str) -> io::Result<(Session, io::Result<String>)> {
+        let _lock = self.read_lock(id)?;
+        let session = self.load_unlocked(id)?;
+        Ok((session, fs::read_to_string(self.path(id).join("prompt.md"))))
+    }
+
+    // Older sessions may have no lock file until their first write.
+    fn read_lock(&self, id: &str) -> io::Result<Option<fs::File>> {
         let lock = match fs::File::open(self.path(id).join(".flock")) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return self.load_unlocked(id),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         lock.lock_shared()?;
-        self.load_unlocked(id)
+        Ok(Some(lock))
     }
 
     fn load_unlocked(&self, id: &str) -> io::Result<Session> {

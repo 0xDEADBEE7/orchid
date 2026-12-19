@@ -13,7 +13,12 @@ lock. Writers stage the new prompt and metadata, append events, then publish
 metadata last. If a write fails, the store restores the previous prompt and
 truncates only the new bytes from the transcript. Session lists can still read
 metadata alone. Archiving takes the same exclusive lock and rejects busy
-sessions. Only session creation makes a new session directory.
+sessions. Only session creation makes a new session directory. If the first
+save fails, the store cleans up the new files so the caller can retry.
+
+Workers read the agent and prompt under one shared lock. They release it
+before contacting the provider and use the same prompt for requests and
+token estimates throughout the worker's lifetime.
 
 ## A turn
 
