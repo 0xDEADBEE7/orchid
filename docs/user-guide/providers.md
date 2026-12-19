@@ -53,6 +53,10 @@ Codex appends `/responses`. Full endpoint paths ending in the client's expected
 endpoint (with an optional trailing slash) are used as given. Query strings
 are preserved, and appended paths go before the query string.
 
+Without `--model`, `orchid auth add` looks for models at the same API root.
+For example, both `/v1?tenant=blue` and `/v1/chat/completions?tenant=blue`
+use `/v1/models?tenant=blue` for discovery.
+
 A full `/responses`, `/chat/completions`, or `/messages` endpoint belonging to
 a different API is rejected as a configuration error. Setting the URL does not
 switch request formats: the OpenAI-compatible client uses Chat Completions;

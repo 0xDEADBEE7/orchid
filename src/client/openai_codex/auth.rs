@@ -76,8 +76,8 @@ pub fn access_token(
     ca_bundle: Option<&CaBundle>,
 ) -> Result<CodexTokens, String> {
     load(root, name)?;
-    // A refresh token is single-use, so refreshes are serialised with an flock that the
-    // kernel releases when the process exits. Tokens are re-read once the lock is held.
+    // Refresh tokens are single-use. Hold the lock from the second read until
+    // the refreshed credentials have been saved for other workers.
     let lock = std::fs::File::create(token_path(root, name).with_extension("lock"))
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
@@ -85,27 +85,7 @@ pub fn access_token(
     if tokens.expires_at > chrono::Utc::now().timestamp() + 60 {
         return Ok(tokens);
     }
-    let client_id =
-        std::env::var("ORCHID_CODEX_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.into());
-    let response = http::client(ca_bundle, reqwest::blocking::Client::builder())
-        .map_err(|e| e.to_string())?
-        .post(TOKEN_URL)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", tokens.refresh_token.as_str()),
-            ("client_id", client_id.as_str()),
-        ])
-        .send()
-        .map_err(|e| format!("Codex OAuth refresh failed: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Codex OAuth refresh failed (HTTP {})",
-            response.status()
-        ));
-    }
-    let value: serde_json::Value = response
-        .json()
-        .map_err(|_| "invalid OAuth refresh response")?;
+    let value = refresh(&tokens.refresh_token, ca_bundle)?;
     tokens.access_token = value["access_token"]
         .as_str()
         .ok_or("OAuth refresh response missing access token")?
@@ -117,6 +97,31 @@ pub fn access_token(
         chrono::Utc::now().timestamp() + value["expires_in"].as_i64().unwrap_or(3600);
     save(root, name, &tokens)?;
     Ok(tokens)
+}
+
+/// Exchange a single-use refresh token for the provider's OAuth response.
+fn refresh(refresh_token: &str, ca_bundle: Option<&CaBundle>) -> Result<serde_json::Value, String> {
+    let client_id =
+        std::env::var("ORCHID_CODEX_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.into());
+    let response = http::client(ca_bundle, reqwest::blocking::Client::builder())
+        .map_err(|e| e.to_string())?
+        .post(TOKEN_URL)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .map_err(|e| format!("Codex OAuth refresh failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Codex OAuth refresh failed (HTTP {})",
+            response.status()
+        ));
+    }
+    response
+        .json()
+        .map_err(|_| "invalid OAuth refresh response".into())
 }
 
 /// Starts the authentication flow.

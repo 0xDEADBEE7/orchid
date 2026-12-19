@@ -114,8 +114,11 @@ fn endpoint(settings: &Settings, ui: &Prompter, preset: &Preset, name: &str) -> 
         _ => "Base URL",
     };
     let base_url = ui.ask("--base-url", hint, preset.base_url)?;
+    // Validate the URL before prompting for credentials or saving anything,
+    // even when an explicit --model bypasses discovery.
+    let models_url = crate::client::models_endpoint(&base_url).map_err(io::Error::other)?;
     let key = credential(settings, ui, preset, &base_url, name)?;
-    let model = pick_model(settings, ui, preset, &base_url, key.as_deref())?;
+    let model = pick_model(settings, ui, preset, models_url, key.as_deref())?;
     let mut headers = headers(ui, preset)?;
     let mut connection = json!({"interface": "openai", "base_url": base_url, "model": model});
     match key {
@@ -129,29 +132,22 @@ fn endpoint(settings: &Settings, ui: &Prompter, preset: &Preset, name: &str) -> 
     Ok(connection)
 }
 
-/// Returns the key reference to store: `env.NAME`, or on a terminal (when the
-/// variable is unset) a pasted key saved to a private file as `file.PATH`.
-fn credential(
-    settings: &Settings,
-    ui: &Prompter,
-    preset: &Preset,
-    base_url: &str,
-    name: &str,
-) -> io::Result<Option<String>> {
-    // A provider's key variable is only offered for that provider's own URL.
+/// Suggest a provider's key variable only for its own URL. An explicit
+/// --key-env works for any provider, including keyless local presets.
+fn key_variable(ui: &Prompter, preset: &Preset, base_url: &str) -> io::Result<String> {
     let suggested = if base_url == preset.base_url {
         preset.key_env
     } else {
         ""
     };
-    let asked = !preset.key_env.is_empty() || preset.key == "custom";
-    let key_env = match asked || flag_value(ui.args, "--key-env").is_some() {
-        true => ui.ask(
+    let key_env = match flag_value(ui.args, "--key-env") {
+        Some(name) => name,
+        None if preset.key_env.is_empty() && preset.key != "custom" => return Ok(String::new()),
+        None => ui.ask(
             "--key-env",
             "Environment variable with the API key (blank for none)",
             suggested,
         )?,
-        false => String::new(),
     };
     if !key_env
         .chars()
@@ -162,6 +158,19 @@ fn credential(
             "--key-env takes the name of an environment variable, not the key",
         ));
     }
+    Ok(key_env)
+}
+
+/// Return an environment reference or let an interactive user store a key
+/// privately if the selected variable is missing.
+fn credential(
+    settings: &Settings,
+    ui: &Prompter,
+    preset: &Preset,
+    base_url: &str,
+    name: &str,
+) -> io::Result<Option<String>> {
+    let key_env = key_variable(ui, preset, base_url)?;
     let reference = Some(format!("env.{key_env}")).filter(|_| !key_env.is_empty());
     if reference.is_none() || !ui.interactive || std::env::var_os(&key_env).is_some() {
         return Ok(reference);
@@ -196,13 +205,13 @@ fn pick_model(
     settings: &Settings,
     ui: &Prompter,
     preset: &Preset,
-    base_url: &str,
+    models_url: reqwest::Url,
     key: Option<&str>,
 ) -> io::Result<String> {
     if let Some(model) = flag_value(ui.args, "--model") {
         return Ok(model);
     }
-    let models = model_ids(&settings.root, base_url, preset.key == "azure", key);
+    let models = model_ids(&settings.root, models_url, preset.key == "azure", key);
     if ui.interactive && !models.is_empty() {
         let shown = models[..models.len().min(12)].join(", ");
         let more = models.len().saturating_sub(12);
@@ -228,13 +237,7 @@ fn pick_model(
 }
 
 /// Lists the endpoint's model IDs (OpenAI-compatible `GET /models`), if it answers.
-fn model_ids(root: &Path, base_url: &str, azure: bool, key: Option<&str>) -> Vec<String> {
-    let base = base_url.trim_end_matches('/');
-    let url = if base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
-    };
+fn model_ids(root: &Path, url: reqwest::Url, azure: bool, key: Option<&str>) -> Vec<String> {
     // Best effort: a CA bundle problem is reported by the test request instead.
     let builder = reqwest::blocking::Client::builder();
     let Ok(http) = ca_bundle(root).and_then(|bundle| client(bundle.as_ref(), builder)) else {

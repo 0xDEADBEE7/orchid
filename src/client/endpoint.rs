@@ -1,25 +1,53 @@
 use super::{ClientError, ClientErrorKind};
 
+const CHAT: &str = "/chat/completions";
+
 #[derive(Clone, Copy)]
 pub(super) enum Api {
     Chat,
     Responses,
 }
 
+/// Discover models next to the resolved Chat endpoint, including when the
+/// configured URL already ends in `/chat/completions` under a custom prefix.
+pub(crate) fn models_endpoint(base: &str) -> Result<reqwest::Url, ClientError> {
+    let mut url = parse(base)?;
+    let path = url.path().trim_end_matches('/');
+    let root = match path.strip_suffix(CHAT) {
+        Some(root) => root.to_owned(),
+        None => api_root(path, Api::Chat)?,
+    };
+    url.set_path(&format!("{root}/models"));
+    Ok(url)
+}
+
+/// Keep complete endpoints as supplied, including trailing slashes and queries.
 pub(super) fn resolve(base: &str, api: Api) -> Result<String, ClientError> {
-    let mut url = reqwest::Url::parse(base).map_err(|_| configuration_error("invalid base URL"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(configuration_error("base URL must use HTTP or HTTPS"));
-    }
+    let mut url = parse(base)?;
     let path = url.path().trim_end_matches('/');
     let expected = match api {
-        Api::Chat => "/chat/completions",
+        Api::Chat => CHAT,
         Api::Responses => "/responses",
     };
     if path.ends_with(expected) {
         return Ok(base.into());
     }
-    if ["/chat/completions", "/responses", "/messages"]
+    let root = api_root(path, api)?;
+    url.set_path(&format!("{root}{expected}"));
+    Ok(url.into())
+}
+
+fn parse(base: &str) -> Result<reqwest::Url, ClientError> {
+    let url = reqwest::Url::parse(base).map_err(|_| configuration_error("invalid base URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(configuration_error("base URL must use HTTP or HTTPS"));
+    }
+    Ok(url)
+}
+
+/// Validate a base path before adding the interface's default API version.
+fn api_root(path: &str, api: Api) -> Result<String, ClientError> {
+    if [CHAT, "/responses", "/messages"]
         .iter()
         .any(|endpoint| path.ends_with(endpoint))
     {
@@ -27,12 +55,10 @@ pub(super) fn resolve(base: &str, api: Api) -> Result<String, ClientError> {
             "endpoint does not match the configured client interface",
         ));
     }
-    let suffix = match api {
-        Api::Chat if !path.ends_with("/v1") => "/v1/chat/completions",
-        _ => expected,
-    };
-    url.set_path(&format!("{path}{suffix}"));
-    Ok(url.into())
+    Ok(match api {
+        Api::Chat if !path.ends_with("/v1") => format!("{path}/v1"),
+        _ => path.to_owned(),
+    })
 }
 
 fn configuration_error(message: &str) -> ClientError {
@@ -42,6 +68,24 @@ fn configuration_error(message: &str) -> ClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn models_follow_the_chat_prefix_and_preserve_query_parameters() {
+        for (path, expected) in [
+            ("", "/v1/models"),
+            ("/proxy/", "/proxy/v1/models"),
+            ("/v1?tenant=blue", "/v1/models?tenant=blue"),
+            ("/v1/?next=/responses", "/v1/models?next=/responses"),
+            ("/v1/chat/completions", "/v1/models"),
+            (
+                "/gateway%2Fteam/chat/completions/?x=a%2Fb&x=2",
+                "/gateway%2Fteam/models?x=a%2Fb&x=2",
+            ),
+        ] {
+            let url = models_endpoint(&format!("https://example.com{path}")).unwrap();
+            assert_eq!(url.as_str(), format!("https://example.com{expected}"));
+        }
+    }
 
     #[test]
     fn preserves_complete_endpoints() {
@@ -104,6 +148,9 @@ mod tests {
             (Api::Responses, "file:///v1/responses"),
         ] {
             assert!(resolve(url, api).is_err());
+            if matches!(api, Api::Chat) {
+                assert!(models_endpoint(url).is_err());
+            }
         }
     }
 }

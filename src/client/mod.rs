@@ -11,4 +11,5 @@ pub use base::{
     Client, ClientError, ClientErrorKind, ClientEvent, ClientRequest, Message, ToolDefinition,
 };
 pub use echo::EchoClient;
+pub(crate) use endpoint::models_endpoint;
 pub use factory::client_for;
