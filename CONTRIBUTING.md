@@ -52,8 +52,8 @@ before adding more code.
 
 ```sh
 topo score --guide src
-topo score src/provider/lifecycle.rs::try_run_with_progress
-topo src/provider/lifecycle.rs::try_run_with_progress
+topo score src/provider/lifecycle.rs::run_turn
+topo src/provider/lifecycle.rs::run_turn
 topo score --detail src/provider/lifecycle.rs
 ```
 

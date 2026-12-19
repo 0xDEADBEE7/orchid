@@ -9,18 +9,24 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{io, time::Instant};
 
-/// Runs the requested operation.
+/// Run a turn in memory, including any transcript replacement.
 pub fn run(
     provider: &dyn Provider,
     settings: &Settings,
     session: &mut Session,
 ) -> io::Result<String> {
-    run_with_progress(provider, settings, session, |_| None, |_| Ok(()))
+    try_run_with_progress(
+        provider,
+        settings,
+        session,
+        |_| Ok(None),
+        |_| Ok(()),
+        |_, _| Ok(()),
+    )
 }
 
-/// Runs one turn: request, run tools, repeat until a reply has no tool calls.
-/// `progress` persists each step and may block (hook exit 2); `inbox` adds
-/// queued messages before each request, never between a call and its result.
+/// Run a turn with append-only progress. If compaction is needed, return
+/// `Unsupported` before requesting a summary. For rotation use [`try_run_with_progress`].
 pub fn run_with_progress<F, I>(
     provider: &dyn Provider,
     settings: &Settings,
@@ -32,15 +38,34 @@ where
     F: FnMut(&Session) -> Option<String>,
     I: FnMut(&mut Session) -> io::Result<()>,
 {
-    try_run_with_progress(
+    let save = |s: &Session| Ok(progress(s));
+    run_turn(provider, settings, session, save, inbox, None)
+}
+
+/// Run a turn with the same persistence callbacks as the CLI worker.
+/// `progress` saves each step and may return a hook block reason. `inbox`
+/// delivers queued messages before each request. `rotate` must commit the
+/// replacement (e.g. [`crate::Store::rotate`]) before returning success.
+/// Any callback error stops the turn immediately.
+pub fn try_run_with_progress(
+    provider: &dyn Provider,
+    settings: &Settings,
+    session: &mut Session,
+    progress: impl FnMut(&Session) -> io::Result<Option<String>>,
+    inbox: impl FnMut(&mut Session) -> io::Result<()>,
+    mut rotate: impl FnMut(&Session, &[Event]) -> io::Result<()>,
+) -> io::Result<String> {
+    run_turn(
         provider,
         settings,
         session,
-        |s| Ok(progress(s)),
+        progress,
         inbox,
-        |_, _| Ok(()),
+        Some(&mut rotate),
     )
 }
+
+type Rotate<'a> = dyn FnMut(&Session, &[Event]) -> io::Result<()> + 'a;
 
 struct Turn<'a> {
     provider: &'a dyn Provider,
@@ -49,15 +74,13 @@ struct Turn<'a> {
     prompt_hash: String,
 }
 
-/// Like `run_with_progress`, but a failed save stops the turn immediately.
-/// Only a successful save may return a hook decision.
-pub(super) fn try_run_with_progress(
+fn run_turn(
     provider: &dyn Provider,
     settings: &Settings,
     session: &mut Session,
     mut progress: impl FnMut(&Session) -> io::Result<Option<String>>,
     mut inbox: impl FnMut(&mut Session) -> io::Result<()>,
-    mut rotate: impl FnMut(&Session, &[Event]) -> io::Result<()>,
+    mut rotate: Option<&mut Rotate<'_>>,
 ) -> io::Result<String> {
     // A worker keeps its own prompt even if the session changes on disk.
     let prompt = match provider.system_prompt() {
@@ -72,7 +95,7 @@ pub(super) fn try_run_with_progress(
     };
     loop {
         inbox(session)?;
-        turn.enforce_token_limit(session, &mut progress, &mut inbox, &mut rotate)?;
+        turn.enforce_token_limit(session, &mut progress, &mut inbox, rotate.as_deref_mut())?;
         check(progress(session))?;
         let (answer, usage, calls) = collect(stream_with_retries(provider, settings, session)?);
         usage::record_usage(session, usage, prompt, &turn.prompt_hash);
@@ -103,7 +126,7 @@ impl Turn<'_> {
         session: &mut Session,
         progress: &mut impl FnMut(&Session) -> io::Result<Option<String>>,
         inbox: &mut impl FnMut(&mut Session) -> io::Result<()>,
-        rotate: &mut impl FnMut(&Session, &[Event]) -> io::Result<()>,
+        rotate: Option<&mut Rotate<'_>>,
     ) -> io::Result<()> {
         let agent = &self.settings.agent;
         let Some(limit) = agent.max_tokens.and_then(|n| u64::try_from(n).ok()) else {
@@ -116,6 +139,8 @@ impl Turn<'_> {
         if !agent.auto_compact || agent.connection == "echo" || limit == 0 {
             return Err(exceeded(session, input, limit, ""));
         }
+        let hint = "auto-compaction requires try_run_with_progress";
+        let rotate = rotate.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, hint))?;
         let started = Instant::now();
         let mut fields = json!({});
         let result = self.compact(session, limit, progress, rotate, &mut fields);
@@ -126,12 +151,8 @@ impl Turn<'_> {
         inbox(session)?;
         let after = u64::from(usage::estimate_request_tokens(&session.events, self.prompt));
         if after > limit {
-            return Err(exceeded(
-                session,
-                after,
-                limit,
-                "queued messages exceed the cap",
-            ));
+            let reason = "queued messages exceed the cap";
+            return Err(exceeded(session, after, limit, reason));
         }
         Ok(())
     }
@@ -143,7 +164,7 @@ impl Turn<'_> {
         session: &mut Session,
         limit: u64,
         progress: &mut impl FnMut(&Session) -> io::Result<Option<String>>,
-        rotate: &mut impl FnMut(&Session, &[Event]) -> io::Result<()>,
+        rotate: &mut Rotate<'_>,
         fields: &mut Value,
     ) -> io::Result<Option<&'static str>> {
         let Some(mut plan) = compact::plan(session, self.prompt, limit) else {

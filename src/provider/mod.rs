@@ -11,7 +11,7 @@ mod lifecycle;
 mod usage;
 pub use command::run_command as command;
 pub use defs::tools as tool_definitions;
-pub use lifecycle::{run, run_with_progress};
+pub use lifecycle::{run, run_with_progress, try_run_with_progress};
 
 pub trait Provider {
     /// Providers that keep their own prompt expose it for token estimates.

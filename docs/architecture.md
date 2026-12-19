@@ -37,6 +37,11 @@ The leading `compaction` event records N, the summary and its usage snapshot.
 Readers need only the active file. The worker resets the hook cursor, drains
 the queue and estimates the new input in full before continuing.
 
+Library callers persisting a turn can use `provider::try_run_with_progress`
+with `Store::save`, `Store::drain` and `Store::rotate` as the three callbacks.
+The append-only `run_with_progress` returns `Unsupported` before requesting
+a summary if rotation is needed. `provider::run` compacts in memory.
+
 ## A turn
 
 `send` stores the user message (after running its hooks) and claims the session
