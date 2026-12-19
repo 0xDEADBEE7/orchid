@@ -100,7 +100,7 @@ fn run(
     let stdin = fs::File::open(&path);
     let _ = fs::remove_file(&path);
     let working_dir = session.metadata.working_dir.as_deref();
-    let _stop = WorkerStop::defer(session)?;
+    let _stop = HookStop::defer(session, depth)?;
     let mut child = Command::new(executable(settings, &hook.script))
         .current_dir(working_dir.map_or_else(|| settings.root.clone(), PathBuf::from))
         .envs(settings.child_env())
@@ -113,7 +113,8 @@ fn run(
         .process_group(0)
         .spawn()?;
     let stderr = capture_stderr(&mut child);
-    let status = wait(&mut child, Duration::from_secs(hook.timeout.unwrap_or(30)))?;
+    let timeout = Duration::from_secs(hook.timeout.unwrap_or(30));
+    let status = wait(&mut child, timeout, depth + 1)?;
     // A backgrounded grandchild may hold stderr open. Don't wait for it to exit.
     let text = stderr
         .recv_timeout(Duration::from_secs(1))
@@ -137,35 +138,47 @@ fn capture_stderr(child: &mut Child) -> mpsc::Receiver<String> {
 }
 
 /// Reap the hook, killing its entire group on timeout or worker cancellation.
-fn wait(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+fn wait(child: &mut Child, timeout: Duration, depth: u32) -> io::Result<ExitStatus> {
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
         if STOP_REQUESTED.load(Ordering::Relaxed) || start.elapsed() >= timeout {
-            // SAFETY: process_group(0) made this unreaped child the group leader.
-            // Its PID cannot be reused until we reap it.
-            if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
+            cancel(child, depth);
             return Err(io::Error::new(io::ErrorKind::TimedOut, "hook timed out"));
         }
         thread::sleep(Duration::from_millis(10));
     }
 }
 
-// Hooks run synchronously in a worker. Its normal SIGTERM would leave a hook's
-// separate group running, so defer exit until the wait loop cleans up the group.
+/// A nested CLI belongs to this group but its hook leads a new one. Give the
+/// CLI time to relay TERM and clean up that group before we kill the CLI too.
+fn cancel(child: &mut Child, depth: u32) {
+    // SAFETY: process_group(0) made this unreaped child the group leader.
+    // Its PID cannot be reused until after both signals.
+    let signal = |sig| unsafe { libc::killpg(child.id() as libc::pid_t, sig) };
+    if depth < MAX_DEPTH && signal(libc::SIGTERM) == 0 {
+        // These waits overlap. Inner groups escalate first, with several
+        // polling intervals per level, well within stop's two-second deadline.
+        thread::sleep(Duration::from_millis(60) * (MAX_DEPTH - depth));
+    }
+    if signal(libc::SIGKILL) != 0 {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+// A normal SIGTERM would leave the hook's separate group running. Defer exit
+// until the wait loop cleans it up, including in CLIs launched by other hooks.
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-struct WorkerStop(libc::sigaction);
+struct HookStop(libc::sigaction);
 
-impl WorkerStop {
-    /// Only the owning worker needs to forward `orchid stop` to an active hook.
-    fn defer(session: &Session) -> io::Result<Option<Self>> {
-        if session.metadata.pid != Some(std::process::id()) {
+impl HookStop {
+    /// Workers receive TERM from `stop`, nested CLIs from the enclosing hook.
+    fn defer(session: &Session, depth: u32) -> io::Result<Option<Self>> {
+        if depth == 0 && session.metadata.pid != Some(std::process::id()) {
             return Ok(None);
         }
         extern "C" fn request_stop(_: libc::c_int) {
@@ -187,7 +200,7 @@ impl WorkerStop {
     }
 }
 
-impl Drop for WorkerStop {
+impl Drop for HookStop {
     fn drop(&mut self) {
         // SAFETY: defer saved the previous action for this signal.
         unsafe { libc::sigaction(libc::SIGTERM, &self.0, std::ptr::null_mut()) };

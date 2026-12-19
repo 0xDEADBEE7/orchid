@@ -56,10 +56,11 @@ root; a bare name not found there is looked up on `PATH`.
   guard therefore allows the action, so make guards map their own errors to
   exit 2 (`trap 'exit 2' ERR` in bash).
 
-Each hook runs synchronously in its own process group. If it times out or
-`orchid stop` cancels the worker during the hook, Orchid kills the hook and
-all descendants still in its group. A hook that exits normally can leave
-background work running with `long-task >/dev/null 2>&1 &`.
+Each hook runs synchronously in its own process group. If a hook times out or
+`orchid stop` cancels the worker, Orchid stops the active hook, its descendants
+in that group and any nested hooks it started through the CLI. A nested hook
+with a shorter timeout can still time out on its own. A hook that exits
+normally can leave background work running with `long-task >/dev/null 2>&1 &`.
 
 A hook may call the CLI, e.g. `orchid send --no-run --id "$ORCHID_SESSION_ID" "context"`.
 While a turn is running, sends are queued and delivered before the next model

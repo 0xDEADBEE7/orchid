@@ -221,7 +221,58 @@ fn hook_timeout_stops_descendants_too() {
 }
 
 #[test]
+fn a_nested_hook_timeout_lets_the_outer_hook_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root).unwrap();
+    fs::write(
+        root.join("config.json"),
+        r#"{"hooks":{"on-event":[{"script":"outer","timeout":5},{"script":"inner","timeout":1}]}}"#,
+    )
+    .unwrap();
+    script(
+        root,
+        "outer",
+        r#"[ "$ORCHID_HOOK_DEPTH" = 1 ] || exit 0
+           "$ORCHID_BIN" send --no-run --id "$ORCHID_SESSION_ID" nested && : > resumed"#,
+    );
+    script(
+        root,
+        "inner",
+        r#"[ "$ORCHID_HOOK_DEPTH" = 2 ] || exit 0
+           : > started; sleep 2; : > late"#,
+    );
+    let created = command(root, &["create", "--connection", "echo"]);
+    let id = created["id"].as_str().unwrap();
+    command(root, &["send", "--no-run", "--id", id, "hello"]);
+    assert!(root.join("started").exists());
+    assert!(root.join("resumed").exists());
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert!(!root.join("late").exists());
+}
+
+#[test]
 fn stop_cancels_the_active_worker_hook_and_its_descendants() {
+    check_hook_cancellation(
+        r#"grep -q '"role":"assistant"' || exit 0
+           [ ! -f started ] || exit 0
+           (: > started; sleep 1; : > late) >/dev/null 2>&1 &
+           wait"#,
+    );
+}
+
+#[test]
+fn stop_reaches_nested_hooks_even_when_the_script_ignores_term() {
+    check_hook_cancellation(
+        r#"case "$ORCHID_HOOK_DEPTH" in
+             1) [ ! -f started ] && grep -q '"role":"assistant"' || exit 0 ;;
+             3) trap '' TERM; : > started; sleep 1; : > late; exit 0 ;;
+           esac
+           "$ORCHID_BIN" send --no-run --id "$ORCHID_SESSION_ID" nested"#,
+    );
+}
+
+fn check_hook_cancellation(body: &str) {
     use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -231,15 +282,7 @@ fn stop_cancels_the_active_worker_hook_and_its_descendants() {
         r#"{"hooks":{"on-event":[{"script":"guard.sh","timeout":10}]}}"#,
     )
     .unwrap();
-    // Only the worker's assistant event should start this hook.
-    script(
-        root,
-        "guard.sh",
-        r#"grep -q '"role":"assistant"' || exit 0
-           [ ! -f started ] || exit 0
-           (: > started; sleep 1; : > late) >/dev/null 2>&1 &
-           wait"#,
-    );
+    script(root, "guard.sh", body);
     let created = command(root, &["create", "--connection", "echo"]);
     let id = created["id"].as_str().unwrap();
     command(root, &["send", "--id", id, "hello"]);
