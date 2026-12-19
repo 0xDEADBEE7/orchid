@@ -24,12 +24,21 @@ pub fn clip(value: Value) -> Value {
     if len <= MAX_OUTPUT {
         return value;
     }
-    let head: String = text.chars().take(MAX_OUTPUT / 2).collect();
-    let tail: String = text.chars().skip(len - MAX_OUTPUT / 2).collect();
-    let cut = len - MAX_OUTPUT;
-    Value::String(format!(
-        "{head}\n[... {cut} characters truncated ...]\n{tail}"
-    ))
+    // Include the marker in the budget so replaying a stored result is a
+    // no-op. Its width can grow when the omitted count gains another digit.
+    let mut keep = MAX_OUTPUT;
+    let marker = loop {
+        let cut = len - keep;
+        let marker = format!("\n[... {cut} characters truncated ...]\n");
+        if keep + marker.len() == MAX_OUTPUT {
+            break marker;
+        }
+        keep = MAX_OUTPUT - marker.len();
+    };
+    let mut clipped: String = text.chars().take(keep / 2).collect();
+    clipped.push_str(&marker);
+    clipped.extend(text.chars().skip(len - keep.div_ceil(2)));
+    Value::String(clipped)
 }
 
 /// Reads files relative to a base directory.

@@ -281,11 +281,17 @@ fn text_with_tool_calls_runs_the_calls_and_bad_arguments_become_tool_errors() {
 
 #[test]
 fn oversized_tool_output_keeps_head_and_tail() {
-    let big = format!("{}{}", "a".repeat(60_000), "z".repeat(10));
+    let big = format!("{}{}", "β".repeat(60_000), "z".repeat(10));
     let clipped = orchid::tools::clip(serde_json::Value::String(big));
     let text = clipped.as_str().unwrap();
-    assert!(text.len() < 50_100 && text.starts_with('a') && text.ends_with("zzzzzzzzzz"));
-    assert!(text.contains("characters truncated"));
+    assert_eq!(text.chars().count(), 50_000);
+    assert!(text.starts_with('β') && text.ends_with("zzzzzzzzzz"));
+    let [head, marker, tail] = text.lines().collect::<Vec<_>>()[..] else {
+        panic!("expected one truncation marker")
+    };
+    let omitted = 60_010 - head.chars().count() - tail.chars().count();
+    assert_eq!(marker, format!("[... {omitted} characters truncated ...]"));
+    assert_eq!(orchid::tools::clip(clipped.clone()), clipped);
     let small = serde_json::json!({"ok": true});
     assert_eq!(orchid::tools::clip(small.clone()), small);
 }
