@@ -60,10 +60,22 @@ pub const ENV_FILE: &str = "env.bash";
 /// Hook scripts by event name, run in order.
 pub type HookMap = HashMap<String, Vec<HookDefinition>>;
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Comparison {
+    Eq,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct HookDefinition {
-    pub script: String,
+    #[serde(flatten)]
+    pub conditions: HashMap<Comparison, HashMap<String, Value>>,
+    pub run: String,
     /// Seconds before the hook is killed (default 30).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,

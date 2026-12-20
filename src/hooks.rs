@@ -5,6 +5,8 @@ use crate::{
     config::{HookDefinition, Settings},
     model::{Event, Session},
 };
+mod conditions;
+
 use serde_json::json;
 use std::{
     env, fs,
@@ -29,7 +31,14 @@ const MAX_STDERR: u64 = 64 * 1024;
 /// reason if one blocked; the remaining hooks then do not run.
 pub fn fire(settings: &Settings, name: &str, trigger: &Event, session: &Session) -> Option<String> {
     let depth = depth();
-    let hooks: Vec<_> = settings.hooks(name).collect();
+    let metadata = std::cell::OnceCell::new();
+    let hooks: Vec<_> = settings
+        .hooks(name)
+        .filter(|hook| {
+            hook.conditions.is_empty()
+                || hook.matches(metadata.get_or_init(|| json!(session.metadata)))
+        })
+        .collect();
     if hooks.is_empty() || depth >= MAX_DEPTH {
         return None;
     }
@@ -41,7 +50,6 @@ pub fn fire(settings: &Settings, name: &str, trigger: &Event, session: &Session)
         outcome(
             settings,
             name,
-            hook,
             session,
             run(settings, name, hook, &input, session, depth),
         )
@@ -60,12 +68,9 @@ pub fn fire_events(settings: &Settings, session: &Session, from: usize) -> Optio
 fn outcome(
     settings: &Settings,
     name: &str,
-    hook: &HookDefinition,
     session: &Session,
     result: io::Result<(ExitStatus, String)>,
 ) -> Option<String> {
-    let fields =
-        |extra: serde_json::Value| json!({"event": name, "script": hook.script, "detail": extra});
     let (level, message, blocked) = match &result {
         Ok((status, stderr)) if status.code() == Some(2) => {
             let reason = Some(stderr.trim())
@@ -78,10 +83,11 @@ fn outcome(
         Err(_) => ("error", "hook failed", None),
     };
     let detail = match result {
-        Ok((status, stderr)) => json!({"status": status.code(), "stderr": stderr}),
+        Ok((status, _)) => json!({"status": status.code()}),
         Err(error) => json!({"error": error.to_string()}),
     };
-    settings.log(&session.metadata.id, level, message, fields(detail));
+    let fields = json!({"event": name, "detail": detail});
+    settings.log(&session.metadata.id, level, message, fields);
     blocked
 }
 
@@ -112,7 +118,8 @@ fn run(
 ) -> io::Result<(ExitStatus, String)> {
     let working_dir = session.metadata.working_dir.as_deref();
     let _stop = HookStop::defer(session, depth)?;
-    let mut child = Command::new(executable(settings, &hook.script))
+    let mut child = Command::new("bash")
+        .args(["-c", &hook.run])
         .current_dir(working_dir.map_or_else(|| settings.root.clone(), PathBuf::from))
         .envs(settings.child_env())
         .env("ORCHID_SESSION_ID", &session.metadata.id)
@@ -227,23 +234,4 @@ fn depth() -> u32 {
         .ok()
         .and_then(|depth| depth.parse().ok())
         .unwrap_or(0)
-}
-
-/// Resolves a hook script: paths are relative to the config root; a bare name is
-/// a file in the root if executable there, otherwise looked up on PATH.
-pub fn executable(settings: &Settings, script: &str) -> PathBuf {
-    let path = Path::new(script);
-    let local = settings.root.join(path);
-    if path.components().count() > 1 || path.is_absolute() || is_executable(&local) {
-        local.canonicalize().unwrap_or(local)
-    } else {
-        path.to_path_buf()
-    }
-}
-
-/// Whether a path is an executable file.
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }

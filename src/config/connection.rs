@@ -1,13 +1,47 @@
 //! Provider connection resolution, credentials and model discovery.
 use super::{read_json, Connection, Credential, ResolvedConnection, Settings};
 use crate::client::http::{ca_bundle, client, CaBundle};
+use crate::model::Subscription;
 use serde_json::Value;
-use std::{collections::HashMap, fs, io, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs, io,
+    path::Path,
+    time::Duration,
+};
+
+fn read_connection(root: &Path, name: &str) -> io::Result<Connection> {
+    read_json(&root.join("connections").join(format!("{name}.json")))
+}
+
+impl crate::Metadata {
+    pub fn refresh_subscription(&mut self, root: &Path) {
+        self.subscription = subscription(root, &self.agent.connection);
+    }
+}
+
+fn subscription(root: &Path, name: &str) -> Option<Subscription> {
+    if name.is_empty() || name == "echo" || name.contains('/') {
+        return None;
+    }
+    let connection = read_connection(root, name).ok()?;
+    let auth = connection.auth?;
+    if connection.interface == "local" || auth.is_empty() || auth.contains('/') {
+        return None;
+    }
+    if !crate::client::openai_codex::auth::token_path(root, &auth).is_file() {
+        return None;
+    }
+    let path = root.join("usage").join(format!("{auth}.json"));
+    let mut usage = read_json::<BTreeMap<String, Value>>(&path).unwrap_or_default();
+    usage.retain(|key, _| matches!(key.as_str(), "provider" | "checked_at" | "windows"));
+    Some(Subscription { auth, usage })
+}
 
 impl Settings {
     /// Read the named connection from the configuration root.
     pub fn connection(&self, name: &str) -> io::Result<Connection> {
-        read_json(&self.root.join("connections").join(format!("{name}.json")))
+        read_connection(&self.root, name)
     }
 
     /// Resolve credentials, TLS settings and headers for a provider.

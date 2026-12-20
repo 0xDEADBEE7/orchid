@@ -27,6 +27,7 @@ impl Store {
         append_queued(&mut session, self.queued(id)?);
         session.append(event);
         if run {
+            session.metadata.refresh_subscription(&self.root);
             session.metadata.status = Status::Running;
             session.metadata.pid = Some(std::process::id());
             session.metadata.termination_reason = None;
@@ -57,6 +58,9 @@ impl Store {
         let delivered = !queued.is_empty();
         let requested = append_queued(session, queued);
         let again = requested && finish == Some(Status::Idle);
+        if again {
+            session.metadata.refresh_subscription(&self.root);
+        }
         if let Some(status) = finish.filter(|_| !again) {
             session.metadata.status = status;
             session.metadata.pid = None;

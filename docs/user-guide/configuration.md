@@ -26,7 +26,7 @@ For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
   "tools": ["bash", "fs_read", "fs_edit"],
   "max_tokens": 120000,
   "auto_compact": true,
-  "hooks": {"on-tool-call": [{"script": "hooks/guard.sh", "timeout": 10}]}
+  "hooks": {"on-tool-call": [{"run": "bash \"$ORCHID_CONFIG/hooks/guard.sh\"", "timeout": 10}]}
 }
 ```
 

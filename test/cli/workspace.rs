@@ -354,7 +354,8 @@ fn an_existing_session_picks_up_global_bash_setup() {
 fn configure_family(root: &Path, listener: &std::net::TcpListener) {
     configure_connection(root, listener);
     let parent = json!({"prompt":"default", "connection":"test", "tools":["bash"]});
-    let child = json!({"prompt":"default", "hooks":{"on-event":[{"script":"reply.sh"}]}});
+    let child =
+        json!({"prompt":"default", "hooks":{"on-event":[{"run":"\"$ORCHID_CONFIG/reply.sh\""}]}});
     fs::write(root.join("agents/default.json"), parent.to_string()).unwrap();
     fs::write(root.join("agents/child.json"), child.to_string()).unwrap();
     fs::write(

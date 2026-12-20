@@ -45,6 +45,13 @@ impl From<&Metadata> for Child {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Subscription {
+    pub auth: String,
+    #[serde(flatten)]
+    pub usage: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Metadata {
     pub id: String,
     pub label: Option<String>,
@@ -64,6 +71,8 @@ pub struct Metadata {
     pub agent_name: Option<String>,
     /// The session's own copy of its agent, including its effective workspace.
     pub agent: Agent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<Subscription>,
     /// Preserve an explicit grant that happens to match the current directory
     /// when `set --working-dir` replaces the automatic grant.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -292,6 +301,7 @@ impl Session {
                 parent_version: None,
                 children: BTreeMap::new(),
                 agent_name: None,
+                subscription: None,
                 agent: agent.unwrap_or_default(),
                 working_dir_in_agent_workspace: false,
                 policy: None,

@@ -50,6 +50,7 @@ fn run_send(
     // (exit 2) keeps it out of the transcript.
     let event = Session::message("user", message.to_owned());
     let mut preview = session.clone();
+    preview.metadata.refresh_subscription(&settings.root);
     preview.append(event.clone());
     if let Some(reason) = orchid::hooks::fire_events(settings, &preview, session.events.len()) {
         let reason = format!("blocked by hook: {reason}");

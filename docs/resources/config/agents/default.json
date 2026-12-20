@@ -5,6 +5,6 @@
   "tools": ["bash", "fs_read", "fs_edit"],
   "max_tokens": 120000,
   "hooks": {
-    "on-turn-end": [{"script": "hooks/notify-parent.sh"}]
+    "on-turn-end": [{"run": "sh \"$ORCHID_CONFIG/hooks/notify-parent.sh\""}]
   }
 }

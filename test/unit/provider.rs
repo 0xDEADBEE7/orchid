@@ -657,7 +657,8 @@ fn on_tool_call_hook_exiting_2_blocks_the_tool_and_other_failures_do_not() {
         std::fs::write(&script, format!("#!/bin/sh\necho nope >&2\nexit {code}\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let hook = orchid::config::HookDefinition {
-            script: "gate.sh".into(),
+            conditions: Default::default(),
+            run: "./gate.sh".into(),
             timeout: None,
         };
         settings.hooks.insert("on-tool-call".into(), vec![hook]);

@@ -88,7 +88,7 @@ fn run_provider(
         };
         let last = session.events.len() - 1;
         if !store.finish(&mut session, Status::Idle)? {
-            return finish_success(settings, id, session, reply, last);
+            return finish_success(store, settings, id, session, reply, last);
         }
     }
 }
@@ -129,6 +129,7 @@ fn configured_provider(
 
 /// Performs the finish success operation.
 fn finish_success(
+    store: &crate::Store,
     settings: &Settings,
     id: &str,
     session: Session,
@@ -136,7 +137,7 @@ fn finish_success(
     last: usize,
 ) -> io::Result<String> {
     settings.log(id, "info", "worker finished successfully", json!({}));
-    turn_end(settings, &session, last);
+    turn_end(store, settings, &session, last);
     Ok(serde_json::json!({"id":id,"status":"idle","message":reply}).to_string())
 }
 
@@ -172,15 +173,18 @@ fn finish_failure(
     for event in &session.events[first_unfired..=failure] {
         let _ = crate::hooks::fire(settings, "on-event", event, &session);
     }
-    turn_end(settings, &session, failure);
+    turn_end(store, settings, &session, failure);
     settings.log(id, "error", "worker failed", json!({"error": message}));
     Err(error)
 }
 
 /// Fires on-turn-end with the event that ended the turn (the reply or the
 /// failure), after success or failure.
-fn turn_end(settings: &Settings, session: &Session, index: usize) {
+fn turn_end(store: &crate::Store, settings: &Settings, session: &Session, index: usize) {
     let _ = crate::hooks::fire(settings, "on-turn-end", &session.events[index], session);
+    if session.metadata.subscription.is_some() {
+        let _ = store.refresh_subscription(&session.metadata.id);
+    }
 }
 
 #[cfg(test)]
@@ -201,7 +205,8 @@ mod tests {
         settings.hooks.insert(
             "on-event".into(),
             vec![crate::config::HookDefinition {
-                script: "record.sh".into(),
+                conditions: Default::default(),
+                run: "./record.sh".into(),
                 timeout: None,
             }],
         );

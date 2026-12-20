@@ -18,7 +18,7 @@ fn create(root: &Path, listener: &TcpListener) -> String {
     let agent = json!({
         "prompt": "default", "connection": "local", "tools": ["bash"],
         "auto_compact": true, "max_tokens": 4000,
-        "hooks": {"on-event": [{"script": "record.sh"}]}
+        "hooks": {"on-event": [{"run": "\"$ORCHID_CONFIG/record.sh\""}]}
     });
     fs::write(root.join("connections/local.json"), connection.to_string()).unwrap();
     fs::write(root.join("agents/default.json"), agent.to_string()).unwrap();
