@@ -21,6 +21,19 @@ with `orchid session "$ID" --agent NAME` replaces the entire agent and prompt,
 including any session-specific hook edits. Older sessions without copied
 defaults no longer run those defaults automatically.
 
+## Environment variables
+
+Orchid stores `run` verbatim. Bash expands variables each time the hook runs.
+Quote each expansion to keep it a single argument, even in paths with spaces.
+
+```json
+{"run":"python3 \"$ORCHID_CONFIG/hooks/report.py\" \"$ORCHID_SESSION_ID\" \"$ORCHID_HOOK_EVENT\""}
+```
+
+Hook commands appear in session metadata and every hook's input. Keep secrets
+out of `run`: export them in the environment and read them inside the script
+(e.g. `os.environ["REPORT_TOKEN"]` in Python).
+
 ## Conditions
 
 Operators compare dot paths relative to `session.metadata`. All comparisons
