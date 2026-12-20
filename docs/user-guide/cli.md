@@ -46,7 +46,7 @@ Notes:
 - `--working-dir` must resolve to an existing directory. It defaults to
   the config root. Use `--working-dir .` for the directory you are in.
   Bash and hooks start there, and file tools resolve relative paths there.
-  Orchid adds it to [`metadata.agent.workspace`](configuration.md#workspace).
+  Orchid adds it to [`metadata.agent.workspace`](configuration/workspace.md).
   `set ID --working-dir D` replaces the automatic grant and preserves any
   directories the agent explicitly included.
 - Statuses: `idle`, `running`, `failed` (the provider kept failing, or setup
@@ -68,7 +68,7 @@ orchid send --id "$ID" -- "Now add a regression test."
 ## Session history
 
 `orchid get "$ID"` reads the active `events.jsonl`. After
-[auto-compaction](configuration.md#auto-compaction) the file begins with a
+[auto-compaction](configuration/input-limits.md) the file begins with a
 `compaction` event containing `summary` and `archive_number`, followed by
 the retained events. `--last-message` returns the latest actual assistant
 message in that file, or `null` if none remains.
@@ -78,3 +78,9 @@ as `archive-0.jsonl`, `archive-1.jsonl` and so on. Snapshots overlap.
 Use `event_id` to recognise repeats. Follow the active filename with
 `tail -F` across rotations. For an audit, inspect the files directly.
 See [how to inspect a compaction](../feat/auto-compact/how-to-inspect-a-compaction.md).
+
+## Related
+
+- [Agent settings](configuration.md#agents)
+- [Running child sessions](orchestration.md)
+- [Orchid guides](../README.md#guides)

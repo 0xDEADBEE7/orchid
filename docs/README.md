@@ -58,14 +58,18 @@ tail -F ~/.config/orchid/sessions/$ID/events.jsonl | jq .   # follow across comp
 ## Guides
 
 - [CLI reference](user-guide/cli.md)
-- [Configuration](user-guide/configuration.md): agents, connections, prompts
-- [Providers](user-guide/providers.md): `auth add` and base URLs for common providers
-- [Hooks](user-guide/hooks.md): enforcing policy with scripts
-- [Orchestration and workflows](user-guide/orchestration.md): sub-agents, background workers, scripted fan-out
+- [Agent configuration](user-guide/configuration.md)
+- [Provider setup](user-guide/providers.md)
+- [Session workspaces](user-guide/configuration/workspace.md)
+- [Session hooks](user-guide/hooks.md)
+- [Running child sessions](user-guide/orchestration.md)
+- [Parallel workers in Python](user-guide/orchestration/parallel-workers.md)
 - [Architecture](architecture.md)
 - [Contributing](../CONTRIBUTING.md)
 
 ## Design notes
+
+- [Reducing token usage](token-efficiency/index.md)
 
 - [Auto-compaction](feat/auto-compact/README.md)
 - [Child sessions and workspaces](feat/session-children-and-workspaces/README.md)

@@ -1,4 +1,4 @@
-# Orchestration and workflows
+# Running child sessions
 
 Every agent runs in its own session. The parent can inspect all of its
 direct children and choose which results should trigger a new turn.
@@ -48,63 +48,6 @@ right after its current turn, so you can always send.
 The orchestrator prompt in `docs/resources/config/prompts/orchestrator.md`
 (regenerate with `make prompts` from `docs/orchestrator/`) follows this model.
 
-## Scripted workflows
-
-For deterministic fan-out (Claude Code-style workflows), drive sessions from a
-script. `await` is the blocking primitive:
-
-```bash
-orchid await ID... [--timeout SECONDS]   # default 60
-```
-
-It prints `{"sessions":[{"id","status","message","reason"}]}` once every session
-has finished, where `message` is the last assistant message of idle sessions and
-`reason` explains a failure. Exit status: 0 all idle, 1 if any failed, was
-cancelled or was terminated, 2 on timeout.
-
-A minimal Python helper:
-
-```python
-import json, subprocess
-from concurrent.futures import ThreadPoolExecutor
-
-def orchid(*args):
-    out = subprocess.run(["orchid", *args], capture_output=True, text=True)
-    return json.loads(out.stdout or out.stderr)
-
-def agent(prompt, agent="worker", schema=None, working_dir=None):
-    """Runs one sub-agent to completion; returns its reply (parsed if schema)."""
-    extra = ["--working-dir", working_dir] if working_dir else []
-    sid = orchid("create", "--agent", agent, *extra)["id"]
-    if schema:
-        prompt += "\nReply with only JSON matching this schema:\n" + json.dumps(schema)
-    for attempt in range(2):
-        orchid("send", "--id", sid, "--", prompt)
-        result = orchid("await", sid, "--timeout", "3600")["sessions"][0]
-        if result["status"] != "idle":
-            return None
-        if not schema:
-            return result["message"]
-        try:
-            return json.loads(result["message"])
-        except (TypeError, ValueError):
-            prompt = "That was not valid JSON. Reply with only the JSON."
-    return None
-
-def parallel(*thunks):
-    with ThreadPoolExecutor() as pool:
-        return list(pool.map(lambda thunk: thunk(), thunks))
-
-# pipeline: plain composition; loop-until-dry: a while loop over agent().
-reviews = parallel(*(lambda f=f: agent(f"Review {f} for bugs.") for f in ["a.rs", "b.rs"]))
-summary = agent("Summarise these reviews:\n" + "\n".join(filter(None, reviews)))
-```
-
-Give parallel workers separate working directories (e.g. git worktrees) when
-they may edit files. To run a workflow from an orchestrator without blocking
-it, start the script detached (`python flow.py > flow.log 2>&1 &`) and have it
-finish with `"$ORCHID_BIN" send --id "$ORCHID_SESSION_ID" -- "<result>"`.
-
 ## Inspecting and stopping
 
 - `orchid get ID --last-message` prints the latest assistant message;
@@ -116,3 +59,8 @@ finish with `"$ORCHID_BIN" send --id "$ORCHID_SESSION_ID" -- "<result>"`.
   delivered by the next `send`.
 - Statuses: `running`, `idle`, `failed` (e.g. the provider kept failing),
   `terminated` (token cap, or a hook blocked), `cancelled`.
+
+## Related
+
+- [Run child sessions in parallel from Python](orchestration/parallel-workers.md)
+- [CLI reference](cli.md)

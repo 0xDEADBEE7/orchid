@@ -31,28 +31,21 @@ Workers read the agent and prompt under one shared lock. They release it
 before contacting the provider and use the same prompt for requests and
 token estimates throughout the worker's lifetime. The file tools check
 resolved paths against the worker's snapshot of
-[`agent.workspace`](user-guide/configuration.md#workspace).
+[`agent.workspace`](user-guide/configuration/workspace.md).
 Bash commands and hooks run with the worker's permissions from the
 session's working directory. The optional global
-[`bash_setup`](user-guide/configuration.md#global-startup-file) supplies the
+[`bash_setup`](user-guide/configuration/bash.md#global-startup-file) supplies the
 environment for Bash commands. Hooks keep their own startup behavior.
 
 ## Auto-compaction
 
-If the pending input exceeds `max_tokens` and the agent has `auto_compact`
-enabled, the worker [selects whole exchanges](feat/auto-compact/which-messages-stay-verbatim.md)
-and asks the same model for one short handover of older work. The summary
-request has its own input check and no tools or retries. Completed calls
-count towards cumulative usage. The worker keeps the last ordinary reply's
-input measurement until it knows whether the transcript changed.
+The worker checks [input limits](user-guide/configuration/input-limits.md)
+before each request. A summary call has no tools or retries. The worker keeps
+the last reply's input measurement until it knows whether history changed.
 
-Under the exclusive lock, the store verifies the worker and transcript,
-stages the replacement, links the original to `archive-N.jsonl` and renames
-the staged file over `events.jsonl`. N starts at zero. If interrupted before
-the rename, the next writer removes the unfinished link before appending.
-The leading `compaction` event records N, the summary and its usage snapshot.
-Readers need only the active file. The worker resets the hook cursor, drains
-the queue and estimates the new input in full before continuing.
+The store [rotates the transcript](feat/auto-compact/how-orchid-rotates-the-transcript.md)
+under the exclusive lock. Readers need only `events.jsonl`. After rotation the
+worker resets the hook cursor, drains the queue and estimates the new input in full.
 
 Library callers persisting a turn can use `provider::try_run_with_progress`
 with `Store::save`, `Store::drain` and `Store::rotate` as the three callbacks.
@@ -96,3 +89,8 @@ become a `failure` (or `termination`) event with the reason in
 | `src/hooks.rs` | hook execution and the exit-2 rule |
 | `src/tools.rs`, `src/tools/bash.rs` | `bash`, shell setup, `fs_read`, `fs_edit`, output cap |
 | `src/workspace.rs`, `src/workspace/` | workspace roots and file opens |
+
+## Related
+
+- [Session workspaces](user-guide/configuration/workspace.md)
+- [Auto-compaction](feat/auto-compact/README.md)

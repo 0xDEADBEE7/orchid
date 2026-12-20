@@ -1,8 +1,6 @@
-# Structured Task Memory
+# Keeping task state between runs
 
-**Category:** Compression  
-**Expected impact:** Medium-high  
-**Risk:** Medium
+Proposal: compression. Expected impact: medium-high. Risk: medium.
 
 ## Problem
 
@@ -26,7 +24,7 @@ Introduce a structured `task_state` field in `metadata.json`. The model maintain
 
 ## Why this is different from summarisation
 
-[Rolling summarisation](rolling-summarisation.md) compresses history retroactively. Structured task memory is proactive — state is written in structured form as it is produced, so it never needs to be recovered from prose. The two are complementary.
+Rolling summarisation compresses history retroactively. Structured task memory is proactive — state is written in structured form as it is produced, so it never needs to be recovered from prose. The two are complementary.
 
 ## Signal to look for
 
@@ -37,3 +35,8 @@ High input token counts on the first step of a new run on an ongoing task — co
 - Requires the model to reliably call the update tool; prompt discipline matters
 - Schema should be defined and documented so the model has clear expectations
 - Risk is losing nuance that prose captures but structured fields don't — keep an `attempts` or `notes` free-text field as an escape valve
+
+## Related
+
+- [Measuring token costs per session](measurement.md)
+- [Reducing token usage](index.md)

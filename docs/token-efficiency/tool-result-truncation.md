@@ -1,8 +1,6 @@
-# Tool Result Truncation
+# Limiting tool output in history
 
-**Category:** Compression  
-**Expected impact:** High  
-**Risk:** Low
+Proposal: compression. Expected impact: high. Risk: low.
 
 ## Problem
 
@@ -20,10 +18,15 @@ The limit should be configurable per policy or per session so it can be tuned fo
 
 ## Signal to look for
 
-A spike in the `cumulative-input` column of `orchid usage` at a specific step, where input tokens roughly double or more. That step likely contains a large tool result that entered context.
+Compare `marginal_input` before and after a large tool result. Check the transcript before attributing a jump to that result.
 
 ## Notes
 
 - The truncation suffix is important — it tells the model what happened and gives it agency to retrieve the rest
 - Exit codes and the last N lines are usually more signal-dense than the first N lines; truncation should prefer keeping the tail
-- This is the lowest-risk technique: it only removes noise, not reasoning
+- Truncation can hide the first error. Keep a way to retrieve omitted lines.
+
+## Related
+
+- [Measuring token costs per session](measurement.md)
+- [Reducing token usage](index.md)

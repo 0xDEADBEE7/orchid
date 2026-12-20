@@ -84,3 +84,8 @@ orchid auth add portkey-aipe \
   --header x-portkey-provider=anthropic \
   --header x-portkey-api-key=env.VIRTUAL_AIPE_PORTKEY_AUTH_TOKEN
 ```
+
+## Related
+
+- [Provider setup](providers.md)
+- [Corporate CA bundles and proxies](configuration/network.md)
