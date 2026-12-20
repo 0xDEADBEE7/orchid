@@ -134,12 +134,6 @@ impl Settings {
             })
     }
 
-    /// Hooks for an event: global hooks first, then the agent's own.
-    pub fn hooks(&self, event: &str) -> impl Iterator<Item = &HookDefinition> {
-        let global = self.hooks.get(event).into_iter().flatten();
-        global.chain(self.agent.hooks.get(event).into_iter().flatten())
-    }
-
     /// Hooks and Bash commands without explicit setup use the current env.bash.
     pub fn child_env(&self) -> Vec<(&'static str, std::ffi::OsString)> {
         let mut env = self.orchid_env();

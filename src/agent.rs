@@ -30,7 +30,7 @@ pub struct Agent {
     /// Try to summarise older work once when the next request exceeds the cap.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_compact: bool,
-    /// Hooks that run for this agent's sessions, after the global hooks.
+    /// Session copies include global defaults first.
     #[serde(default, skip_serializing_if = "HookMap::is_empty")]
     pub hooks: HookMap,
 }
@@ -53,8 +53,12 @@ pub struct AgentSummary {
 impl Settings {
     /// Reads `agents/<name>.json` and checks that its prompt exists.
     pub fn agent_named(&self, name: &str) -> io::Result<Agent> {
-        let agent: Agent = read_json(&self.root.join("agents").join(format!("{name}.json")))?;
+        let mut agent: Agent = read_json(&self.root.join("agents").join(format!("{name}.json")))?;
         self.prompt_text(&agent.prompt)?;
+        for (event, defaults) in &self.hooks {
+            let hooks = agent.hooks.entry(event.clone()).or_default();
+            hooks.splice(..0, defaults.iter().cloned());
+        }
         Ok(agent)
     }
 

@@ -48,7 +48,7 @@ For `ca-bundle.pem`, `ORCHID_CA_BUNDLE`, and proxy settings, see
   the worker terminates the turn unless compaction is enabled. An input at
   the limit still fits. An uncapped agent never compacts. A zero cap and
   the `echo` connection leave compaction disabled.
-- `hooks`: run for this agent's sessions after the global hooks in `config.json`.
+- `hooks`: copied after the defaults in `config.json`. See [hooks](hooks.md).
   See [Hooks](hooks.md).
 
 `orchid create --agent worker` copies the agent into the session (`metadata.json`

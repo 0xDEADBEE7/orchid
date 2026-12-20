@@ -92,7 +92,7 @@ fn sync_hook_receives_versioned_session_envelope_after_persist() {
         "hook.sh",
         "echo \"$1\" >&2; cat > received.json",
     );
-    settings.hooks.insert(
+    settings.agent.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
@@ -101,7 +101,7 @@ fn sync_hook_receives_versioned_session_envelope_after_persist() {
         }],
     );
     let store = Store::new(dir.path()).unwrap();
-    let mut session = Session::new(None, None, None);
+    let mut session = Session::new(None, None, Some(settings.agent.clone()));
     store.create(&session).unwrap();
     session = store
         .append_event(
@@ -125,42 +125,39 @@ fn sync_hook_receives_versioned_session_envelope_after_persist() {
 }
 
 #[test]
-fn global_hooks_run_before_agent_hooks_in_declared_order() {
+fn session_hooks_are_copied_in_order_and_reset_on_reapply() {
     let dir = tempfile::tempdir().unwrap();
-    let mut settings = settings(dir.path());
-    script(dir.path(), "one.sh", "echo one >> order");
-    script(dir.path(), "two.sh", "echo two >> order");
-    settings.hooks.insert(
-        "on-event".into(),
-        vec![HookDefinition {
-            conditions: Default::default(),
-            run: "./one.sh".into(),
-            timeout: None,
-        }],
-    );
-    // Agent hooks run after the global ones.
-    settings.agent.hooks.insert(
-        "on-event".into(),
-        vec![HookDefinition {
-            conditions: Default::default(),
-            run: "./two.sh".into(),
-            timeout: None,
-        }],
-    );
-    let store = Store::new(dir.path()).unwrap();
-    let mut session = Session::new(None, None, None);
-    store.create(&session).unwrap();
-    session = store
-        .append_event(
-            &session.metadata.id,
-            Session::message("user", "hello".into()),
-        )
+    let root = dir.path();
+    init(root).unwrap();
+    let config = root.join("config.json");
+    fs::write(
+        &config,
+        r#"{"hooks":{"on-event":[{"run":"echo one >> order"}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("agents/default.json"),
+        r#"{"prompt":"default","hooks":{"on-event":[{"run":"echo two >> order"}]}}"#,
+    )
+    .unwrap();
+    let created = command(root, &["create"]);
+    let id = created["id"].as_str().unwrap();
+    fs::write(
+        &config,
+        r#"{"hooks":{"on-event":[{"run":"echo new >> order"}]}}"#,
+    )
+    .unwrap();
+    let send = || command(root, &["send", "--no-run", "--id", id, "hello"]);
+    send();
+    let store = Store::new(root).unwrap();
+    store
+        .update(id, |s| s.metadata.agent.hooks.clear())
         .unwrap();
-    assert!(fire_events(&settings, &session, 0).is_none());
-    assert_eq!(
-        fs::read_to_string(dir.path().join("order")).unwrap(),
-        "one\ntwo\n"
-    );
+    send();
+    command(root, &["session", id, "--agent", "default"]);
+    send();
+    let order = fs::read_to_string(root.join("order")).unwrap();
+    assert_eq!(order, "one\ntwo\nnew\ntwo\n");
 }
 
 #[test]
@@ -168,7 +165,7 @@ fn hook_timeout_fails_open() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = settings(dir.path());
     script(dir.path(), "slow.sh", "sleep 1");
-    settings.hooks.insert(
+    settings.agent.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
@@ -176,7 +173,7 @@ fn hook_timeout_fails_open() {
             timeout: Some(0),
         }],
     );
-    let mut session = Session::new(None, None, None);
+    let mut session = Session::new(None, None, Some(settings.agent.clone()));
     let event = Session::message("user", "hello".into());
     session.append(event.clone());
     // A timeout is logged and does not block.
@@ -191,7 +188,7 @@ fn hooks_run_from_session_working_directory() {
     let mut settings = settings(dir.path());
     std::fs::create_dir(dir.path().join("work")).unwrap();
     fs::write(dir.path().join("pwd.sh"), "pwd > cwd").unwrap();
-    settings.hooks.insert(
+    settings.agent.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
@@ -200,7 +197,7 @@ fn hooks_run_from_session_working_directory() {
         }],
     );
     let work = dir.path().join("work").to_string_lossy().into_owned();
-    let mut session = Session::new(None, Some(work), None);
+    let mut session = Session::new(None, Some(work), Some(settings.agent.clone()));
     let event = Session::message("user", "hello".into());
     session.append(event.clone());
     assert!(fire(&settings, "on-event", &event, &session).is_none());
@@ -235,8 +232,8 @@ fn hook_commands_and_children_inherit_env_bash_exports() {
         timeout: Some(5),
     };
     let hooks = vec![hook("bash.sh"), hook("env.sh"), hook("sh.sh")];
-    settings.hooks.insert("on-event".into(), hooks);
-    let mut session = Session::new(None, None, None);
+    settings.agent.hooks.insert("on-event".into(), hooks);
+    let mut session = Session::new(None, None, Some(settings.agent.clone()));
     let event = Session::message("user", "hello".into());
     session.append(event.clone());
     assert!(fire(&settings, "on-event", &event, &session).is_none());
@@ -256,7 +253,7 @@ fn hook_timeout_stops_descendants_too() {
         "guard.sh",
         "(: > started; sleep 2; : > late) >/dev/null 2>&1 &\nwait",
     );
-    settings.hooks.insert(
+    settings.agent.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
@@ -264,7 +261,7 @@ fn hook_timeout_stops_descendants_too() {
             timeout: Some(1),
         }],
     );
-    let mut session = Session::new(None, None, None);
+    let mut session = Session::new(None, None, Some(settings.agent.clone()));
     session.append(Session::message("user", "test".into()));
 
     assert!(fire_events(&settings, &session, 0).is_none());

@@ -661,9 +661,10 @@ fn on_tool_call_hook_exiting_2_blocks_the_tool_and_other_failures_do_not() {
             run: "./gate.sh".into(),
             timeout: None,
         };
-        settings.hooks.insert("on-tool-call".into(), vec![hook]);
         let _ = std::fs::remove_file(dir.path().join("ran"));
         let mut session = Session::new(None, None, None);
+        let hooks = &mut session.metadata.agent.hooks;
+        hooks.insert("on-tool-call".into(), vec![hook]);
         run(&TouchThenDone(Cell::new(false)), &settings, &mut session).unwrap();
         assert_eq!(!dir.path().join("ran").exists(), blocked, "exit {code}");
         let reported = session.events.iter().any(|e| {
