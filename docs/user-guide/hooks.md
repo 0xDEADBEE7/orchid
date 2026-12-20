@@ -9,6 +9,9 @@ permissions.
 {"hooks": {"on-tool-call": [{"run": "bash \"$ORCHID_CONFIG/hooks/guard.sh\"", "timeout": 10}]}}
 ```
 
+`timeout` limits each run to a number of seconds (default 30). It does not
+limit how often the hook runs.
+
 Put `hooks` in `config.json` to run for every agent, and in `agents/<name>.json`
 to run only for that agent's sessions. For each event the global hooks run
 first, then the agent's, each in listed order. An agent can add hooks but cannot
@@ -102,7 +105,7 @@ Use `"$ORCHID_CONFIG/hooks/..."` for scripts under the config root.
   - `on-event` for anything else during a turn: the turn stops and the session
     is terminated with the reason.
   - `on-turn-end`: no effect (the turn is over).
-- Orchid logs other failures and timeouts (default 30s) in
+- Orchid logs other failures and timeouts in
   `sessions/<id>/logs.jsonl` and continues. A crashing
   guard therefore allows the action, so make guards map their own errors to
   exit 2 (`trap 'exit 2' ERR` in bash).
