@@ -29,7 +29,11 @@ const MAX_STDERR: u64 = 64 * 1024;
 /// reason if one blocked; the remaining hooks then do not run.
 pub fn fire(settings: &Settings, name: &str, trigger: &Event, session: &Session) -> Option<String> {
     let depth = depth();
-    let hooks: Vec<_> = settings.hooks(name).collect();
+    let auth = session.metadata.subscription.as_ref().map(|s| &s.auth);
+    let hooks: Vec<_> = settings
+        .hooks(name)
+        .filter(|hook| hook.when.as_ref().is_none_or(|w| auth == Some(&w.auth)))
+        .collect();
     if hooks.is_empty() || depth >= MAX_DEPTH {
         return None;
     }

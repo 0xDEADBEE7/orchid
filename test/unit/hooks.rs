@@ -35,6 +35,55 @@ fn command(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
 }
 
 #[test]
+fn subscription_hooks_follow_the_login_even_before_usage_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root).unwrap();
+    fs::create_dir(root.join("auth/tokens")).unwrap();
+    fs::create_dir(root.join("usage")).unwrap();
+    fs::write(root.join("auth/tokens/shared.json"), "{}").unwrap();
+    fs::write(
+        root.join("connections/alias.json"),
+        r#"{"interface":"codex","auth":"shared"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("config.json"),
+        r#"{"hooks":{
+            "on-event":[{"script":"record","when":{"auth":"shared"}}],
+            "on-turn-end":[{"script":"refresh","when":{"auth":"shared"}}]
+        }}"#,
+    )
+    .unwrap();
+    script(root, "record", "cat > received");
+    script(
+        root,
+        "refresh",
+        r#"echo '{"windows":[]}' > usage/shared.json"#,
+    );
+    for name in ["echo", "alias"] {
+        let created = command(root, &["create", "--connection", name]);
+        let id = created["id"].as_str().unwrap();
+        command(root, &["send", "--no-run", "--id", id, "hello"]);
+        assert_eq!(root.join("received").exists(), name == "alias");
+    }
+    let input: serde_json::Value = orchid::config::read_json(&root.join("received")).unwrap();
+    let metadata = &input["session"]["metadata"];
+    let auth = serde_json::json!({"auth":"shared"});
+    assert_eq!(metadata["subscription"], auth);
+    let id = metadata["id"].as_str().unwrap();
+    let store = Store::new(root).unwrap();
+    let message = Session::message("user", "go".into());
+    let start = store.deliver(id, message, true).unwrap().unwrap();
+    assert_eq!(serde_json::json!(start.metadata.subscription), auth);
+    let settings = Settings::load(root).unwrap();
+    let args = ["--id".into(), id.into()];
+    assert!(orchid::provider::command(&store, &settings, &args).is_err());
+    let snapshot = store.metadata(id).unwrap().subscription.unwrap();
+    assert_eq!(snapshot.usage["windows"], serde_json::json!([]));
+}
+
+#[test]
 fn sync_hook_receives_versioned_session_envelope_after_persist() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = settings(dir.path());
@@ -42,6 +91,7 @@ fn sync_hook_receives_versioned_session_envelope_after_persist() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
+            when: None,
             script: "hook.sh".into(),
             timeout: Some(2),
         }],
@@ -73,6 +123,7 @@ fn global_hooks_run_before_agent_hooks_in_declared_order() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
+            when: None,
             script: "one.sh".into(),
             timeout: None,
         }],
@@ -81,6 +132,7 @@ fn global_hooks_run_before_agent_hooks_in_declared_order() {
     settings.agent.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
+            when: None,
             script: "two.sh".into(),
             timeout: None,
         }],
@@ -109,6 +161,7 @@ fn hook_timeout_fails_open() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
+            when: None,
             script: "slow.sh".into(),
             timeout: Some(0),
         }],
@@ -148,6 +201,7 @@ fn hooks_run_from_session_working_directory() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
+            when: None,
             script: "pwd.sh".into(),
             timeout: None,
         }],
@@ -183,6 +237,7 @@ fn a_bash_hook_runs_the_roots_env_bash_first_and_a_sh_hook_does_not() {
         fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
     let hook = |script: &str| HookDefinition {
+        when: None,
         script: script.into(),
         timeout: Some(5),
     };
@@ -212,6 +267,7 @@ fn hook_timeout_stops_descendants_too() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
+            when: None,
             script: "guard.sh".into(),
             timeout: Some(1),
         }],

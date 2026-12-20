@@ -26,7 +26,7 @@ pub struct CodexTokens {
 }
 
 /// Performs the token path operation.
-fn token_path(root: &Path, name: &str) -> std::path::PathBuf {
+pub(crate) fn token_path(root: &Path, name: &str) -> std::path::PathBuf {
     root.join("auth/tokens").join(format!("{name}.json"))
 }
 

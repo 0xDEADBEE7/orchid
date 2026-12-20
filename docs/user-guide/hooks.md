@@ -15,6 +15,19 @@ first, then the agent's, each in listed order. An agent can add hooks but cannot
 remove or override global ones. A session keeps the copy of its agent's hooks
 made at `create`; global hooks are always read live.
 
+## Subscription hooks
+
+```json
+{"script":"hooks/codex-usage.py","timeout":6,"when":{"auth":"openai-codex"}}
+```
+
+Orchid skips the script unless the connection names that auth profile and
+`auth/tokens/<auth>.json` exists. No usage cache is required.
+
+At turn start and after turn-end hooks, `metadata.subscription` records `auth`
+plus `provider`, `checked_at` and `windows` from `usage/<auth>.json` when
+available. The script owns fetching and throttling; Orchid only reads local files.
+
 ## Events
 
 | Event | When |

@@ -72,6 +72,20 @@ impl Store {
         )
     }
 
+    /// Hooks run after release, so never save the worker's stale session.
+    pub(crate) fn refresh_subscription(&self, id: &str) -> io::Result<()> {
+        let _lock = SessionLock::acquire(&self.path(id))?;
+        let mut metadata = self.metadata(id)?;
+        if metadata.pid.is_none() {
+            let previous = metadata.subscription.take();
+            metadata.refresh_subscription(&self.root);
+            if previous != metadata.subscription {
+                self.stage_metadata(&metadata)?.publish()?;
+            }
+        }
+        Ok(())
+    }
+
     /// A later failed save must not lose the evidence of a previous crash.
     fn stage_metadata(&self, metadata: &Metadata) -> io::Result<persist::Staged> {
         let dir = self.path(&metadata.id);

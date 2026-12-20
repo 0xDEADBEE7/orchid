@@ -62,7 +62,15 @@ pub type HookMap = HashMap<String, Vec<HookDefinition>>;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct HookCondition {
+    pub auth: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct HookDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<HookCondition>,
     pub script: String,
     /// Seconds before the hook is killed (default 30).
     #[serde(default, skip_serializing_if = "Option::is_none")]
