@@ -8,7 +8,7 @@ use std::{
 
 mod index;
 use index::Change;
-pub use index::{SessionPage, Summary};
+pub use index::{SessionPage, SessionRow, Summary};
 mod persist;
 mod queue;
 mod registry;

@@ -121,7 +121,10 @@ const COMMANDS: &[Command] = &[
         name: "list",
         usage: "list [--limit N] [--cursor TOKEN] | list --all",
         about: "Lists sessions by recent activity, newest first (default 100)",
-        details: &["Prints {sessions: [{id, label}], cursor}. Pass the cursor back until null."],
+        details: &[
+            "Prints {sessions: [{id, label, updated_at, status}], cursor}.",
+            "Pass the cursor back until null.",
+        ],
         run: |a, s, _| cli_session::list(s, a),
     },
     Command {

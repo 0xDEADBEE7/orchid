@@ -11,7 +11,7 @@ use std::{
 
 #[path = "page.rs"]
 mod page;
-pub use page::SessionPage;
+pub use page::{SessionPage, SessionRow};
 
 #[derive(Serialize, Deserialize)]
 pub struct Summary {

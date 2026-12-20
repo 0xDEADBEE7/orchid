@@ -88,7 +88,7 @@ fn session_metadata_keeps_an_independent_agent_policy_snapshot() {
 }
 
 #[test]
-fn list_returns_only_session_ids_and_labels() {
+fn list_returns_session_browser_fields() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     orchid::config::init(root).unwrap();
@@ -109,14 +109,14 @@ fn list_returns_only_session_ids_and_labels() {
     let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     let sessions = listed["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);
-    assert_eq!(
-        sessions[1],
-        serde_json::json!({"id": first_id, "label": "first"})
-    );
-    assert_eq!(
-        sessions[0],
-        serde_json::json!({"id": second_id, "label": null})
-    );
+    let store = orchid::Store::new(root).unwrap();
+    for (row, id) in sessions.iter().zip([second_id, first_id]) {
+        let metadata = store.metadata(id).unwrap();
+        assert_eq!(row["id"], id);
+        assert_eq!(row["label"], serde_json::json!(metadata.label));
+        assert_eq!(row["updated_at"], serde_json::json!(metadata.updated_at));
+        assert_eq!(row["status"], "idle");
+    }
 }
 
 #[test]
@@ -179,12 +179,14 @@ fn session_browser_pages_and_label_search() {
     let next = query(&["list", "--cursor", cursor]);
     assert_eq!(
         next,
-        serde_json::json!({"sessions":[{"id":a,"label":"renamed"}],"cursor":null})
+        serde_json::json!({"sessions":[{"id":a,"label":"renamed","status":"idle",
+            "updated_at":store.metadata(&a).unwrap().updated_at}],"cursor":null})
     );
     assert_eq!(query(&["list", "--all"])["sessions"][0]["id"], d);
     let labels = query(&["labels"]);
     let rows = labels["sessions"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r.as_object().unwrap().len() == 2));
     assert!(rows
         .iter()
         .any(|row| row["id"] == a && row["label"] == "renamed"));

@@ -7,7 +7,7 @@ Run `orchid list` asynchronously when the browser opens. It now returns up to
 and turn completion count as activity; renaming does not.
 
 ```json
-{"sessions":[{"id":"abc","label":"Fix auth"},{"id":"def","label":null}],"cursor":"..."}
+{"sessions":[{"id":"abc","label":"Fix auth","updated_at":"2026-10-25T12:34:56Z","status":"idle"}],"cursor":"..."}
 ```
 
 - Render the rows in order. Use the ID as the key, never the label.

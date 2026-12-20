@@ -1,10 +1,18 @@
-use super::{Index, Store, Summary};
-use serde::Serialize;
+use super::{Index, Store};
+use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs::File, io, os::unix::fs::FileExt};
+
+#[derive(Deserialize, Serialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub label: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub status: crate::Status,
+}
 
 #[derive(Serialize)]
 pub struct SessionPage {
-    pub sessions: Vec<Summary>,
+    pub sessions: Vec<SessionRow>,
     pub cursor: Option<String>,
 }
 
@@ -95,7 +103,7 @@ impl Store {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let summary: Summary = serde_json::from_slice(&bytes)?;
+            let summary: SessionRow = serde_json::from_slice(&bytes)?;
             if summary.id != id {
                 continue;
             }
