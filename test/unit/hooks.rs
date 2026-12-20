@@ -50,8 +50,8 @@ fn subscription_hooks_follow_the_login_even_before_usage_exists() {
     fs::write(
         root.join("config.json"),
         r#"{"hooks":{
-            "on-event":[{"script":"record","when":{"auth":"shared"}}],
-            "on-turn-end":[{"script":"refresh","when":{"auth":"shared"}}]
+            "on-event":[{"script":"record","eq":{"subscription.auth":"shared"}}],
+            "on-turn-end":[{"script":"refresh","eq":{"subscription.auth":"shared"}}]
         }}"#,
     )
     .unwrap();
@@ -91,7 +91,7 @@ fn sync_hook_receives_versioned_session_envelope_after_persist() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
-            when: None,
+            conditions: Default::default(),
             script: "hook.sh".into(),
             timeout: Some(2),
         }],
@@ -123,7 +123,7 @@ fn global_hooks_run_before_agent_hooks_in_declared_order() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
-            when: None,
+            conditions: Default::default(),
             script: "one.sh".into(),
             timeout: None,
         }],
@@ -132,7 +132,7 @@ fn global_hooks_run_before_agent_hooks_in_declared_order() {
     settings.agent.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
-            when: None,
+            conditions: Default::default(),
             script: "two.sh".into(),
             timeout: None,
         }],
@@ -161,7 +161,7 @@ fn hook_timeout_fails_open() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
-            when: None,
+            conditions: Default::default(),
             script: "slow.sh".into(),
             timeout: Some(0),
         }],
@@ -201,7 +201,7 @@ fn hooks_run_from_session_working_directory() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
-            when: None,
+            conditions: Default::default(),
             script: "pwd.sh".into(),
             timeout: None,
         }],
@@ -237,7 +237,7 @@ fn a_bash_hook_runs_the_roots_env_bash_first_and_a_sh_hook_does_not() {
         fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
     let hook = |script: &str| HookDefinition {
-        when: None,
+        conditions: Default::default(),
         script: script.into(),
         timeout: Some(5),
     };
@@ -267,7 +267,7 @@ fn hook_timeout_stops_descendants_too() {
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
-            when: None,
+            conditions: Default::default(),
             script: "guard.sh".into(),
             timeout: Some(1),
         }],

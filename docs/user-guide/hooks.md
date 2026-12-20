@@ -15,10 +15,17 @@ first, then the agent's, each in listed order. An agent can add hooks but cannot
 remove or override global ones. A session keeps the copy of its agent's hooks
 made at `create`; global hooks are always read live.
 
-## Subscription hooks
+## Conditions
+
+Operators compare dot paths relative to `session.metadata`. All comparisons
+must match. Missing paths never match, even with `neq`. No conditions means
+always run. Use zero-based array indexes, e.g. `subscription.windows.0.remaining_percent`.
+
+- `eq`, `neq`: JSON equality and inequality, without string coercion.
+- `gt`, `gte`, `lt`, `lte`: numeric comparisons only.
 
 ```json
-{"script":"hooks/codex-usage.py","timeout":6,"when":{"auth":"openai-codex"}}
+{"script":"hooks/codex-usage.py","timeout":6,"eq":{"subscription.auth":"openai-codex"}}
 ```
 
 Orchid skips the script unless the connection names that auth profile and

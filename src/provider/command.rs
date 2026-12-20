@@ -205,7 +205,7 @@ mod tests {
         settings.hooks.insert(
             "on-event".into(),
             vec![crate::config::HookDefinition {
-                when: None,
+                conditions: Default::default(),
                 script: "record.sh".into(),
                 timeout: None,
             }],

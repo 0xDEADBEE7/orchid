@@ -5,6 +5,8 @@ use crate::{
     config::{HookDefinition, Settings},
     model::{Event, Session},
 };
+mod conditions;
+
 use serde_json::json;
 use std::{
     env, fs,
@@ -29,10 +31,13 @@ const MAX_STDERR: u64 = 64 * 1024;
 /// reason if one blocked; the remaining hooks then do not run.
 pub fn fire(settings: &Settings, name: &str, trigger: &Event, session: &Session) -> Option<String> {
     let depth = depth();
-    let auth = session.metadata.subscription.as_ref().map(|s| &s.auth);
+    let metadata = std::cell::OnceCell::new();
     let hooks: Vec<_> = settings
         .hooks(name)
-        .filter(|hook| hook.when.as_ref().is_none_or(|w| auth == Some(&w.auth)))
+        .filter(|hook| {
+            hook.conditions.is_empty()
+                || hook.matches(metadata.get_or_init(|| json!(session.metadata)))
+        })
         .collect();
     if hooks.is_empty() || depth >= MAX_DEPTH {
         return None;
