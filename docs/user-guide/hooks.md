@@ -12,11 +12,27 @@ permissions.
 `timeout` limits each run to a number of seconds (default 30). It does not
 limit how often the hook runs.
 
-Put `hooks` in `config.json` to run for every agent, and in `agents/<name>.json`
-to run only for that agent's sessions. For each event the global hooks run
-first, then the agent's, each in listed order. An agent can add hooks but cannot
-remove or override global ones. A session keeps the copy of its agent's hooks
-made at `create`; global hooks are always read live.
+`create` copies hooks into `metadata.agent.hooks`, with `config.json` defaults
+first, then `agents/<name>.json` hooks for each event. Only the session copy
+runs. Inspect it with `orchid get "$ID" | jq '.metadata.agent.hooks // {}'`.
+
+Changing either source does not update existing sessions. Reapplying an agent
+with `orchid session "$ID" --agent NAME` replaces the entire agent and prompt,
+including any session-specific hook edits. Older sessions without copied
+defaults no longer run those defaults automatically.
+
+## Environment variables
+
+Orchid stores `run` verbatim. Bash expands variables each time the hook runs.
+Quote each expansion to keep it a single argument, even in paths with spaces.
+
+```json
+{"run":"python3 \"$ORCHID_CONFIG/hooks/report.py\" \"$ORCHID_SESSION_ID\" \"$ORCHID_HOOK_EVENT\""}
+```
+
+Hook commands appear in session metadata and every hook's input. Keep secrets
+out of `run`: export them in the environment and read them inside the script
+(e.g. `os.environ["REPORT_TOKEN"]` in Python).
 
 ## Conditions
 

@@ -202,7 +202,7 @@ mod tests {
         let script = root.join("record.sh");
         fs::write(&script, "#!/bin/sh\ncat >> seen\necho >> seen\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        settings.hooks.insert(
+        settings.agent.hooks.insert(
             "on-event".into(),
             vec![crate::config::HookDefinition {
                 conditions: Default::default(),

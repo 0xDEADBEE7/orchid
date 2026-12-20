@@ -27,13 +27,14 @@ const MAX_DEPTH: u32 = 8;
 /// Largest stderr kept from a hook, in bytes.
 const MAX_STDERR: u64 = 64 * 1024;
 
-/// Runs the event's hooks (global, then the agent's) in order. Returns the
+/// Runs the session's hooks in order. Returns the
 /// reason if one blocked; the remaining hooks then do not run.
 pub fn fire(settings: &Settings, name: &str, trigger: &Event, session: &Session) -> Option<String> {
     let depth = depth();
     let metadata = std::cell::OnceCell::new();
-    let hooks: Vec<_> = settings
-        .hooks(name)
+    let hooks = session.metadata.agent.hooks.get(name)?;
+    let hooks: Vec<_> = hooks
+        .iter()
         .filter(|hook| {
             hook.conditions.is_empty()
                 || hook.matches(metadata.get_or_init(|| json!(session.metadata)))
