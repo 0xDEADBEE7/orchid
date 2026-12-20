@@ -119,10 +119,17 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "list",
-        usage: "list",
-        about: "Lists sessions, oldest first",
-        details: &["Prints {sessions: [{id, label}]}."],
-        run: |_, s, _| cli_session::list(s),
+        usage: "list [--limit N] [--cursor TOKEN] | list --all",
+        about: "Lists sessions by recent activity, newest first (default 100)",
+        details: &["Prints {sessions: [{id, label}], cursor}. Pass the cursor back until null."],
+        run: |a, s, _| cli_session::list(s, a),
+    },
+    Command {
+        name: "labels",
+        usage: "labels",
+        about: "Lists all unarchived session IDs and labels for client-side search",
+        details: &["Prints {sessions: [{id, label}]} in unspecified order."],
+        run: |_, s, _| Ok(serde_json::json!({"sessions": s.labels()?}).to_string()),
     },
     Command {
         name: "set",

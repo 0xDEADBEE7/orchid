@@ -110,13 +110,93 @@ fn list_returns_only_session_ids_and_labels() {
     let sessions = listed["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);
     assert_eq!(
-        sessions[0],
+        sessions[1],
         serde_json::json!({"id": first_id, "label": "first"})
     );
     assert_eq!(
-        sessions[1],
+        sessions[0],
         serde_json::json!({"id": second_id, "label": null})
     );
+}
+
+#[test]
+fn default_page_crosses_blocks_without_repeating_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = orchid::Store::new(root).unwrap();
+    let mut last = String::new();
+    for _ in 0..101 {
+        let session = orchid::Session::new(None, None, None);
+        store.create(&session).unwrap();
+        last = session.metadata.id;
+    }
+    use std::io::Write;
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("sessions/.index"))
+        .unwrap();
+    log.write_all(format!("{last}\n").repeat(1000).as_bytes())
+        .unwrap();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let first: serde_json::Value =
+        serde_json::from_slice(&run(binary, root, &["list"]).stdout).unwrap();
+    assert_eq!(first["sessions"].as_array().unwrap().len(), 100);
+    assert_eq!(first["sessions"][0]["id"], last);
+    let second = store.recent(100, first["cursor"].as_str()).unwrap();
+    assert_eq!(second.sessions.len(), 1);
+    assert!(second.cursor.is_none());
+}
+
+#[test]
+fn session_browser_pages_and_label_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    orchid::config::init(root).unwrap();
+    let binary = env!("CARGO_BIN_EXE_orchid");
+    let query = |args: &[&str]| -> serde_json::Value {
+        let result = run(binary, root, args);
+        assert!(result.status.success(), "{args:?}");
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    let create = |label: &str| {
+        query(&["create", "--label", label])["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let a = create("a");
+    let b = create("b");
+    let c = create("c");
+    let store = orchid::Store::new(root).unwrap();
+    let mut session = store.load(&b).unwrap();
+    store.finish(&mut session, orchid::Status::Idle).unwrap();
+    let first = query(&["list", "--limit", "1"]);
+    assert_eq!(first["sessions"][0]["id"], b);
+    let cursor = first["cursor"].as_str().unwrap();
+    let d = create("d");
+    query(&["set", &a, "--label", "renamed"]);
+    query(&["delete", &c]);
+    let next = query(&["list", "--cursor", cursor]);
+    assert_eq!(
+        next,
+        serde_json::json!({"sessions":[{"id":a,"label":"renamed"}],"cursor":null})
+    );
+    assert_eq!(query(&["list", "--all"])["sessions"][0]["id"], d);
+    let labels = query(&["labels"]);
+    let rows = labels["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows
+        .iter()
+        .any(|row| row["id"] == a && row["label"] == "renamed"));
+    assert!(rows.iter().all(|row| row["id"] != c));
+    fs::rename(root.join("sessions/.index"), root.join("previous-index")).unwrap();
+    assert!(!run(binary, root, &["list", "--cursor", cursor])
+        .status
+        .success());
+    assert_eq!(query(&["list"])["sessions"].as_array().unwrap().len(), 3);
+    assert!(!run(binary, root, &["list", "--limit", "0"])
+        .status
+        .success());
 }
 
 #[cfg(unix)]
@@ -324,7 +404,8 @@ fn auth_add_writes_a_connection_wires_the_default_agent_and_tests_it() {
 fn session_entries(root: &std::path::Path) -> Vec<String> {
     fs::read_dir(root.join("sessions"))
         .map(|dir| {
-            dir.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            dir.filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
                 .collect()
         })
         .unwrap_or_default()
@@ -379,7 +460,7 @@ fn help_flags_print_command_help_without_side_effects() {
     assert!(session_entries(root).is_empty());
     let listed: serde_json::Value =
         serde_json::from_slice(&run(binary, root, &["list"]).stdout).unwrap();
-    assert_eq!(listed, serde_json::json!({"sessions": []}));
+    assert_eq!(listed, serde_json::json!({"sessions": [], "cursor":null}));
     // ...and help does not even initialize a missing root.
     let fresh = root.join("fresh");
     assert_eq!(help_text(binary, &fresh, &["create", "--help"]), create);

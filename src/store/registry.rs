@@ -31,7 +31,11 @@ impl Store {
             child.include_working_dir(&self.root);
         }
         let dir = self.path(&child.id);
-        persist::create(&dir, || self.commit(&mut session, Some(prompt), inherited))
+        persist::create(&dir, || {
+            self.commit(&mut session, Some(prompt), inherited)?;
+            self.record(&session.metadata, super::Change::Created);
+            Ok(())
+        })
     }
 
     /// The caller holds this session's exclusive lock. Always lock upwards

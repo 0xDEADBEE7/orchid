@@ -50,15 +50,24 @@ pub(super) fn session(store: &Store, settings: &Settings, args: &[String]) -> io
     Ok(serde_json::json!({"id":id,"agent":name,"updated":true}).to_string())
 }
 
-/// Lists sessions' ids and labels, oldest first, reading only their metadata.
-pub(super) fn list(store: &Store) -> io::Result<String> {
-    let mut sessions = store.list_metadata()?;
-    sessions.sort_by_key(|metadata| metadata.created_at);
-    let sessions: Vec<_> = sessions
-        .into_iter()
-        .map(|metadata| serde_json::json!({"id": metadata.id, "label": metadata.label}))
-        .collect();
-    serde_json::to_string(&serde_json::json!({"sessions":sessions})).map_err(io::Error::other)
+pub(super) fn list(store: &Store, args: &[String]) -> io::Result<String> {
+    let cursor = checked_value(args, "--cursor")?;
+    let limit = checked_value(args, "--limit")?;
+    let limit = if options(args).iter().any(|a| a == "--all") {
+        if limit.is_some() || cursor.is_some() {
+            return Err(invalid("--all cannot be combined with --limit or --cursor"));
+        }
+        usize::MAX
+    } else {
+        limit
+            .as_deref()
+            .unwrap_or("100")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("--limit requires a positive integer"))?
+    };
+    serde_json::to_string(&store.recent(limit, cursor.as_deref())?).map_err(io::Error::other)
 }
 
 /// Read a session or just its latest assistant message.

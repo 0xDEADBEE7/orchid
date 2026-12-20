@@ -6,6 +6,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod index;
+use index::Change;
+pub use index::{SessionPage, Summary};
 mod persist;
 mod queue;
 mod registry;
@@ -89,6 +92,7 @@ impl Store {
             let message = "worker process disappeared".into();
             session.append(Event::new(EventKind::Failure { message }));
             self.commit(&mut session, None, true)?;
+            self.record(&session.metadata, Change::Activity);
             return Ok((session, Some(before)));
         }
         Ok((session, None))
@@ -191,7 +195,9 @@ impl Store {
         }
         let archive = self.root.join("archive");
         fs::create_dir_all(&archive)?;
-        self.archive_registered(&metadata, &dir, &archive.join(id))
+        self.archive_registered(&metadata, &dir, &archive.join(id))?;
+        self.record(&metadata, Change::Archived);
+        Ok(())
     }
 
     /// Install the named agent and its prompt with the current working directory.
@@ -236,6 +242,8 @@ impl Store {
         let mut session = self.load_unlocked(id)?;
         let old_dir = session.metadata.working_dir.clone();
         let parent = session.metadata.parent.clone();
+        let label = session.metadata.label.clone();
+        let status = session.metadata.status;
         edit(&mut session);
         if session.metadata.id != id || session.metadata.parent != parent {
             return Err(io::Error::new(
@@ -249,6 +257,12 @@ impl Store {
                 .move_workspace(old_dir.as_deref(), &self.root);
         }
         self.commit(&mut session, prompt, true)?;
+        if label != session.metadata.label {
+            self.record(&session.metadata, Change::Renamed);
+        }
+        if status == Status::Running && session.metadata.status != Status::Running {
+            self.record(&session.metadata, Change::Activity);
+        }
         Ok(session)
     }
 

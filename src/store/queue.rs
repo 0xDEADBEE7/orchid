@@ -68,6 +68,9 @@ impl Store {
         if delivered || finish.is_some() {
             self.save_unlocked(session)?;
         }
+        if finish.is_some() {
+            self.record(&session.metadata, super::Change::Activity);
+        }
         self.clear_queue(&id);
         Ok(again)
     }

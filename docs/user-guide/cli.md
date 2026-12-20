@@ -16,7 +16,8 @@ flag's value: write `--label=-h` for a label of `-h`.
 | `send --id ID [--no-run] [--] MESSAGE` | Stores the message and starts a worker; queues it if a worker is running | `{id, status: "running", pid}`, `{…, status: "queued", event_id}`, or with `--no-run` `{id, status, no_run}` |
 | `await ID… [--timeout S]` | Waits (default 60s) until no session is running | `{sessions: [{id, status, message, reason}]}`; exit 0 all idle, 1 any failed/cancelled/terminated, 2 timeout |
 | `get ID [--last-message]` | Reads a session (never waits or changes it) | the session, or `{id, last_message}` |
-| `list` | Lists sessions, oldest first | `{sessions: [{id, label}]}` |
+| `list [--limit N] [--cursor TOKEN]` or `list --all` | [Browse sessions](session-browser.md), most recent first (default 100) | `{sessions: [{id, label}], cursor}` |
+| `labels` | All unarchived sessions for [client-side fuzzy search](session-browser.md#fuzzy-search) | `{sessions: [{id, label}]}` |
 | `set ID [--label L] [--working-dir D]` | Edits metadata | `{id, updated}` |
 | `session ID --agent A` | Re-copies an agent (and its prompt) into a session | `{id, agent, updated}` |
 | `stop ID` (alias `kill`) | Ends the worker and its tool commands; marks the session `cancelled` | `{id, status}` |
