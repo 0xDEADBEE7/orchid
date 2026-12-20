@@ -87,12 +87,16 @@ fn subscription_hooks_follow_the_login_even_before_usage_exists() {
 fn sync_hook_receives_versioned_session_envelope_after_persist() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = settings(dir.path());
-    script(dir.path(), "hook.sh", "cat > received.json");
+    script(
+        dir.path(),
+        "hook.sh",
+        "echo \"$1\" >&2; cat > received.json",
+    );
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
-            run: "./hook.sh".into(),
+            run: "./hook.sh private-argument".into(),
             timeout: Some(2),
         }],
     );
@@ -108,6 +112,12 @@ fn sync_hook_receives_versioned_session_envelope_after_persist() {
     assert!(fire_events(&settings, &session, 0).is_none());
     let received: serde_json::Value =
         orchid::config::read_json(&dir.path().join("received.json")).unwrap();
+    let session_dir = dir.path().join("sessions").join(&session.metadata.id);
+    for root in [dir.path(), session_dir.as_path()] {
+        let logs = fs::read_to_string(root.join("logs.jsonl")).unwrap();
+        assert!(logs.contains("hook completed"));
+        assert!(!logs.contains("private-argument"));
+    }
     assert_eq!(received["version"], 1);
     assert_eq!(received["event"]["name"], "on-event");
     assert_eq!(received["session"]["events"].as_array().unwrap().len(), 1);

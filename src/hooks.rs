@@ -50,7 +50,6 @@ pub fn fire(settings: &Settings, name: &str, trigger: &Event, session: &Session)
         outcome(
             settings,
             name,
-            hook,
             session,
             run(settings, name, hook, &input, session, depth),
         )
@@ -69,12 +68,9 @@ pub fn fire_events(settings: &Settings, session: &Session, from: usize) -> Optio
 fn outcome(
     settings: &Settings,
     name: &str,
-    hook: &HookDefinition,
     session: &Session,
     result: io::Result<(ExitStatus, String)>,
 ) -> Option<String> {
-    let fields =
-        |extra: serde_json::Value| json!({"event": name, "run": hook.run, "detail": extra});
     let (level, message, blocked) = match &result {
         Ok((status, stderr)) if status.code() == Some(2) => {
             let reason = Some(stderr.trim())
@@ -87,10 +83,11 @@ fn outcome(
         Err(_) => ("error", "hook failed", None),
     };
     let detail = match result {
-        Ok((status, stderr)) => json!({"status": status.code(), "stderr": stderr}),
+        Ok((status, _)) => json!({"status": status.code()}),
         Err(error) => json!({"error": error.to_string()}),
     };
-    settings.log(&session.metadata.id, level, message, fields(detail));
+    let fields = json!({"event": name, "detail": detail});
+    settings.log(&session.metadata.id, level, message, fields);
     blocked
 }
 
