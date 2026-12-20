@@ -55,7 +55,7 @@ mod tests {
     #[test]
     fn all_fields_must_match() {
         let hook: HookDefinition = serde_json::from_value(json!({
-            "script":"alert", "eq":{"agent.connection":"alias", "enabled":true},
+            "run":"alert", "eq":{"agent.connection":"alias", "enabled":true},
             "neq":{"status":"idle"}, "gt":{"usage.0":0}, "lte":{"usage.0":10},
             "gte":{"count":2}, "lt":{"count":3}
         }))
@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn unknown_operators_are_errors() {
-        let invalid = json!({"script":"alert", "ge":{"count":2}});
+        let invalid = json!({"run":"alert", "ge":{"count":2}});
         assert!(serde_json::from_value::<HookDefinition>(invalid).is_err());
     }
 }

@@ -1,12 +1,12 @@
 # Hooks
 
-Hooks are trusted scripts that run on session events. They can block a
+Hooks are trusted Bash commands that run on session events. They can block a
 tool call or add context. Orchid applies [workspace rules](configuration.md#workspace)
 to `fs_read` and `fs_edit`. Hooks and Bash commands run with the worker's
 permissions.
 
 ```json
-{"hooks": {"on-tool-call": [{"script": "hooks/guard.sh", "timeout": 10}]}}
+{"hooks": {"on-tool-call": [{"run": "bash \"$ORCHID_CONFIG/hooks/guard.sh\"", "timeout": 10}]}}
 ```
 
 Put `hooks` in `config.json` to run for every agent, and in `agents/<name>.json`
@@ -25,7 +25,7 @@ always run. Use zero-based array indexes, e.g. `subscription.windows.0.remaining
 - `gt`, `gte`, `lt`, `lte`: numeric comparisons only.
 
 ```json
-{"script":"hooks/codex-usage.py","timeout":6,"eq":{"subscription.auth":"openai-codex"}}
+{"run":"python3 \"$ORCHID_CONFIG/hooks/codex-usage.py\"","timeout":6,"eq":{"subscription.auth":"openai-codex"}}
 ```
 
 Orchid skips the script unless the connection names that auth profile and
@@ -87,9 +87,9 @@ Hooks receive `ORCHID_CONFIG`, `ORCHID_SESSION_ID`,
 `ORCHID_HOOK_EVENT`, `ORCHID_HOOK_DEPTH`, and `BASH_ENV` when the root has an
 `env.bash`, which a Bash hook runs first. The global
 [`bash_setup`](configuration.md#global-startup-file) setting only
-affects the Bash tool. Hooks run in the session's working
-directory (the config root if none). Script paths are relative to the config
-root. A bare name missing there is looked up on `PATH`.
+affects the Bash tool. Orchid executes `run` with `bash -c` in the session's
+working directory (the config root if none). Relative paths start there.
+Use `"$ORCHID_CONFIG/hooks/..."` for scripts under the config root.
 
 ## Results
 

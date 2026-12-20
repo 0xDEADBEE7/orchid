@@ -38,7 +38,7 @@ fn a_hook_exiting_2_keeps_a_user_message_out_of_the_transcript() {
     set_executable(&root.join("deny.sh"));
     fs::write(
         root.join("config.json"),
-        r#"{"hooks":{"on-event":[{"script":"deny.sh"}]}}"#,
+        r#"{"hooks":{"on-event":[{"run":"./deny.sh"}]}}"#,
     )
     .unwrap();
     let created: serde_json::Value =

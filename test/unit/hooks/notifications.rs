@@ -83,7 +83,7 @@ fn sub_agent_pings_the_idle_parent_hook_once_with_the_published_child_status() {
     let root = dir.path();
     let agent = root.join("agents/default.json");
     let mut settings: Value = read_json(&agent).unwrap();
-    settings["hooks"]["on-event"] = json!([{"script": "observe.sh"}]);
+    settings["hooks"]["on-event"] = json!([{"run": "\"$ORCHID_CONFIG/observe.sh\""}]);
     fs::write(agent, settings.to_string()).unwrap();
     script(root, "observe.sh", "cat >> seen.jsonl; echo >> seen.jsonl");
     let parent = create(root, &["--connection", "echo"]);

@@ -1,6 +1,6 @@
 use orchid::{
     config::{init, HookDefinition, Settings},
-    hooks::{executable, fire, fire_events},
+    hooks::{fire, fire_events},
     model::Session,
     store::Store,
 };
@@ -50,8 +50,8 @@ fn subscription_hooks_follow_the_login_even_before_usage_exists() {
     fs::write(
         root.join("config.json"),
         r#"{"hooks":{
-            "on-event":[{"script":"record","eq":{"subscription.auth":"shared"}}],
-            "on-turn-end":[{"script":"refresh","eq":{"subscription.auth":"shared"}}]
+            "on-event":[{"run":"./record","eq":{"subscription.auth":"shared"}}],
+            "on-turn-end":[{"run":"./refresh","eq":{"subscription.auth":"shared"}}]
         }}"#,
     )
     .unwrap();
@@ -92,7 +92,7 @@ fn sync_hook_receives_versioned_session_envelope_after_persist() {
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
-            script: "hook.sh".into(),
+            run: "./hook.sh".into(),
             timeout: Some(2),
         }],
     );
@@ -124,7 +124,7 @@ fn global_hooks_run_before_agent_hooks_in_declared_order() {
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
-            script: "one.sh".into(),
+            run: "./one.sh".into(),
             timeout: None,
         }],
     );
@@ -133,7 +133,7 @@ fn global_hooks_run_before_agent_hooks_in_declared_order() {
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
-            script: "two.sh".into(),
+            run: "./two.sh".into(),
             timeout: None,
         }],
     );
@@ -162,7 +162,7 @@ fn hook_timeout_fails_open() {
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
-            script: "slow.sh".into(),
+            run: "./slow.sh".into(),
             timeout: Some(0),
         }],
     );
@@ -176,33 +176,16 @@ fn hook_timeout_fails_open() {
 }
 
 #[test]
-fn executable_resolution_distinguishes_path_like_and_bare_names() {
-    let dir = tempfile::tempdir().unwrap();
-    let settings = settings(dir.path());
-    assert_eq!(
-        executable(&settings, "hooks/test.sh"),
-        dir.path().join("hooks/test.sh")
-    );
-    assert_eq!(
-        executable(&settings, "/bin/ls"),
-        std::path::Path::new("/bin/ls").canonicalize().unwrap()
-    );
-    assert_eq!(executable(&settings, "ls"), std::path::PathBuf::from("ls"));
-    std::fs::write(dir.path().join("ls"), "not executable").unwrap();
-    assert_eq!(executable(&settings, "ls"), std::path::PathBuf::from("ls"));
-}
-
-#[test]
 fn hooks_run_from_session_working_directory() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = settings(dir.path());
     std::fs::create_dir(dir.path().join("work")).unwrap();
-    script(dir.path(), "pwd.sh", "pwd > cwd");
+    fs::write(dir.path().join("pwd.sh"), "pwd > cwd").unwrap();
     settings.hooks.insert(
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
-            script: "pwd.sh".into(),
+            run: r#"bash "$ORCHID_CONFIG/pwd.sh""#.into(),
             timeout: None,
         }],
     );
@@ -219,7 +202,7 @@ fn hooks_run_from_session_working_directory() {
 }
 
 #[test]
-fn a_bash_hook_runs_the_roots_env_bash_first_and_a_sh_hook_does_not() {
+fn hook_commands_and_children_inherit_env_bash_exports() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = settings(dir.path());
     fs::write(
@@ -238,7 +221,7 @@ fn a_bash_hook_runs_the_roots_env_bash_first_and_a_sh_hook_does_not() {
     }
     let hook = |script: &str| HookDefinition {
         conditions: Default::default(),
-        script: script.into(),
+        run: format!("./{script}"),
         timeout: Some(5),
     };
     let hooks = vec![hook("bash.sh"), hook("env.sh"), hook("sh.sh")];
@@ -250,8 +233,7 @@ fn a_bash_hook_runs_the_roots_env_bash_first_and_a_sh_hook_does_not() {
     let out = |name: &str| fs::read_to_string(dir.path().join(format!("{name}.out"))).unwrap();
     assert_eq!(out("bash.sh"), "[loaded]\n");
     assert_eq!(out("env.sh"), "[loaded]\n");
-    // bash as `sh` ignores BASH_ENV.
-    assert_eq!(out("sh.sh"), "[]\n");
+    assert_eq!(out("sh.sh"), "[loaded]\n");
 }
 
 #[test]
@@ -268,7 +250,7 @@ fn hook_timeout_stops_descendants_too() {
         "on-event".into(),
         vec![HookDefinition {
             conditions: Default::default(),
-            script: "guard.sh".into(),
+            run: "./guard.sh".into(),
             timeout: Some(1),
         }],
     );
@@ -288,7 +270,7 @@ fn a_nested_hook_timeout_lets_the_outer_hook_continue() {
     init(root).unwrap();
     fs::write(
         root.join("config.json"),
-        r#"{"hooks":{"on-event":[{"script":"outer","timeout":5},{"script":"inner","timeout":1}]}}"#,
+        r#"{"hooks":{"on-event":[{"run":"./outer","timeout":5},{"run":"./inner","timeout":1}]}}"#,
     )
     .unwrap();
     script(
@@ -340,7 +322,7 @@ fn check_hook_cancellation(body: &str) {
     init(root).unwrap();
     fs::write(
         root.join("config.json"),
-        r#"{"hooks":{"on-event":[{"script":"guard.sh","timeout":10}]}}"#,
+        r#"{"hooks":{"on-event":[{"run":"./guard.sh","timeout":10}]}}"#,
     )
     .unwrap();
     script(root, "guard.sh", body);

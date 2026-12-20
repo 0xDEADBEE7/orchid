@@ -74,7 +74,7 @@ fn outcome(
     result: io::Result<(ExitStatus, String)>,
 ) -> Option<String> {
     let fields =
-        |extra: serde_json::Value| json!({"event": name, "script": hook.script, "detail": extra});
+        |extra: serde_json::Value| json!({"event": name, "run": hook.run, "detail": extra});
     let (level, message, blocked) = match &result {
         Ok((status, stderr)) if status.code() == Some(2) => {
             let reason = Some(stderr.trim())
@@ -121,7 +121,8 @@ fn run(
 ) -> io::Result<(ExitStatus, String)> {
     let working_dir = session.metadata.working_dir.as_deref();
     let _stop = HookStop::defer(session, depth)?;
-    let mut child = Command::new(executable(settings, &hook.script))
+    let mut child = Command::new("bash")
+        .args(["-c", &hook.run])
         .current_dir(working_dir.map_or_else(|| settings.root.clone(), PathBuf::from))
         .envs(settings.child_env())
         .env("ORCHID_SESSION_ID", &session.metadata.id)
@@ -236,23 +237,4 @@ fn depth() -> u32 {
         .ok()
         .and_then(|depth| depth.parse().ok())
         .unwrap_or(0)
-}
-
-/// Resolves a hook script: paths are relative to the config root; a bare name is
-/// a file in the root if executable there, otherwise looked up on PATH.
-pub fn executable(settings: &Settings, script: &str) -> PathBuf {
-    let path = Path::new(script);
-    let local = settings.root.join(path);
-    if path.components().count() > 1 || path.is_absolute() || is_executable(&local) {
-        local.canonicalize().unwrap_or(local)
-    } else {
-        path.to_path_buf()
-    }
-}
-
-/// Whether a path is an executable file.
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }

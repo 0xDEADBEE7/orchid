@@ -206,7 +206,7 @@ mod tests {
             "on-event".into(),
             vec![crate::config::HookDefinition {
                 conditions: Default::default(),
-                script: "record.sh".into(),
+                run: "./record.sh".into(),
                 timeout: None,
             }],
         );

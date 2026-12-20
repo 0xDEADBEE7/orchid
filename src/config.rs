@@ -75,7 +75,7 @@ pub enum Comparison {
 pub struct HookDefinition {
     #[serde(flatten)]
     pub conditions: HashMap<Comparison, HashMap<String, Value>>,
-    pub script: String,
+    pub run: String,
     /// Seconds before the hook is killed (default 30).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
