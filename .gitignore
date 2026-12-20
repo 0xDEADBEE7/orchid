@@ -1,6 +1,7 @@
 /target
 .audit/
 .archive/
+.local/
 /bin
 /plan
 .claude

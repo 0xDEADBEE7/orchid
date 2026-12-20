@@ -132,6 +132,52 @@ fn codex_sends_current_headers_and_preserves_gateway_error() {
     assert!(message.contains("model requires a newer version"));
 }
 
+fn session_headers(session: &Session, mut config: ResolvedConnection) -> String {
+    let (base_url, server) = serve_once(
+        "200 OK",
+        "data: {\"type\":\"response.completed\"}\n\ndata: [DONE]\n\n",
+    );
+    config.connection.base_url = base_url;
+    let provider = ClientProvider {
+        client: client_for(config).unwrap(),
+        model: "worker".into(),
+        system_prompt: "test".into(),
+        tools: vec![],
+        params: Default::default(),
+    };
+    provider.stream(session).unwrap();
+    server.join().unwrap().0.to_ascii_lowercase()
+}
+
+#[test]
+fn codex_reuses_the_orchid_session_id_across_workers() {
+    let first = Session::new(None, None, None);
+    let second = Session::new(None, None, None);
+    for session in [&first, &first, &second] {
+        let headers = session_headers(session, connection("openai", codex_credential()));
+        let ids: Vec<_> = headers
+            .lines()
+            .filter_map(|line| line.strip_prefix("session-id: "))
+            .collect();
+        assert_eq!(ids, [session.metadata.id.as_str()]);
+        assert!(!headers.contains("session_id:"));
+    }
+}
+
+#[test]
+fn session_routing_respects_custom_headers_and_leaves_chat_unchanged() {
+    let session = Session::new(None, None, None);
+    let mut config = connection("codex", codex_credential());
+    config.headers.insert("Session-Id".into(), "custom".into());
+    let headers = session_headers(&session, config);
+    assert!(headers.contains("session-id: custom\r\n"));
+    assert_eq!(headers.matches("session-id:").count(), 1);
+
+    let chat = session_headers(&session, connection("openai", None));
+    assert!(!chat.contains("session-id:"));
+    assert!(!chat.contains("session_id:"));
+}
+
 #[test]
 fn codex_bounds_error_body_and_classifies_authentication() {
     let (error, _) = codex_http_response("401 Unauthorized", &"x".repeat(10000));

@@ -198,4 +198,13 @@ impl From<io::Error> for ClientError {
 pub trait Client: Send + Sync {
     /// Streams events for a request.
     fn stream(&self, request: ClientRequest) -> Result<Vec<ClientEvent>, ClientError>;
+
+    /// Use the persistent session identity on transports with session routing.
+    fn stream_for_session(
+        &self,
+        _session_id: &str,
+        request: ClientRequest,
+    ) -> Result<Vec<ClientEvent>, ClientError> {
+        self.stream(request)
+    }
 }

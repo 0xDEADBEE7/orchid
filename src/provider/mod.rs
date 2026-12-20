@@ -51,28 +51,24 @@ impl Provider for ClientProvider {
 
     /// Streams events for a request.
     fn stream(&self, session: &Session) -> io::Result<Vec<StreamEvent>> {
-        self.send(request(self, messages(&session.events)))
+        let request = request(self, messages(&session.events));
+        stream_events(
+            self.client
+                .stream_for_session(&session.metadata.id, request),
+        )
     }
 
     fn summarize(&self, messages: Vec<crate::client::Message>) -> io::Result<Vec<StreamEvent>> {
         // Connection params merge last on both wires. Omit them here so
         // they cannot replace the prompt, history, model or tool policy.
-        self.send(crate::client::ClientRequest {
+        let request = crate::client::ClientRequest {
             model: self.model.clone(),
             system_prompt: compact::INSTRUCTION.into(),
             messages,
             tools: Vec::new(),
             params: Default::default(),
-        })
-    }
-}
-
-impl ClientProvider {
-    fn send(&self, request: crate::client::ClientRequest) -> io::Result<Vec<StreamEvent>> {
-        self.client
-            .stream(request)
-            .map_err(io::Error::other)
-            .map(stream_events)
+        };
+        stream_events(self.client.stream(request))
     }
 }
 
@@ -134,9 +130,11 @@ fn request(
     }
 }
 
-/// Performs the stream events operation.
-fn stream_events(events: Vec<crate::client::ClientEvent>) -> Vec<StreamEvent> {
-    events
+fn stream_events(
+    events: Result<Vec<crate::client::ClientEvent>, crate::client::ClientError>,
+) -> io::Result<Vec<StreamEvent>> {
+    Ok(events
+        .map_err(io::Error::other)?
         .into_iter()
         .filter_map(|event| match event {
             crate::client::ClientEvent::TextDelta(text) => Some(StreamEvent::Text(text)),
@@ -148,5 +146,5 @@ fn stream_events(events: Vec<crate::client::ClientEvent>) -> Vec<StreamEvent> {
             crate::client::ClientEvent::Done => Some(StreamEvent::Done),
             crate::client::ClientEvent::ReasoningDelta(_) => None,
         })
-        .collect()
+        .collect())
 }

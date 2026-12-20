@@ -61,6 +61,14 @@ impl CodexClient {
 impl Client for CodexClient {
     /// Streams events for a request.
     fn stream(&self, request: ClientRequest) -> Result<Vec<ClientEvent>, ClientError> {
+        self.stream_for_session(&Uuid::new_v4().to_string(), request)
+    }
+
+    fn stream_for_session(
+        &self,
+        session_id: &str,
+        request: ClientRequest,
+    ) -> Result<Vec<ClientEvent>, ClientError> {
         let credential = self.connection.credential.as_ref().ok_or_else(|| {
             ClientError::new(
                 ClientErrorKind::Authentication,
@@ -70,7 +78,7 @@ impl Client for CodexClient {
         let (token, account) = auth::CodexAuth::present(credential)?;
         let mut body = request_body(&request);
         merge_params(&mut body, request.params);
-        let response = send_request(&self.connection, token, account, &body)?;
+        let response = send_request(&self.connection, token, account, session_id, &body)?;
         if !response.status().is_success() {
             return Err(super::base::http_error("Codex", response));
         }
@@ -103,6 +111,7 @@ fn send_request(
     connection: &ResolvedConnection,
     token: &str,
     account: &str,
+    session_id: &str,
     body: &serde_json::Value,
 ) -> Result<reqwest::blocking::Response, ClientError> {
     let url = super::endpoint::resolve(
@@ -120,11 +129,18 @@ fn send_request(
         .header("originator", "codex_cli_rs")
         .header("openai-beta", "responses=experimental")
         .header("Version", compatibility::VERSION)
-        .header("Session_Id", Uuid::new_v4().to_string())
         .header("User-Agent", compatibility::USER_AGENT)
         .header("Accept", "text/event-stream")
         .header("Content-Type", "application/json")
         .json(body);
+    // ChatGPT uses this header for cache affinity. Respect a configured override.
+    if !connection
+        .headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("session-id"))
+    {
+        call = call.header("session-id", session_id);
+    }
     for (name, value) in &connection.headers {
         call = call.header(name, value);
     }
