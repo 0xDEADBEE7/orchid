@@ -28,8 +28,11 @@ always run. Use zero-based array indexes, e.g. `subscription.windows.0.remaining
 - `gt`, `gte`, `lt`, `lte`: numeric comparisons only.
 
 ```json
-{"run":"python3 \"$ORCHID_CONFIG/hooks/codex-usage.py\"","timeout":6,"eq":{"subscription.auth":"openai-codex"}}
+{"run":"python3 \"$ORCHID_CONFIG/hooks/codex-usage.py\" || exit 1","timeout":6,"eq":{"subscription.auth":"openai-codex"}}
 ```
+
+`|| exit 1` keeps failures visible in the logs without letting Python's
+exit 2 block a message (for example, if the script is missing).
 
 Orchid skips the script unless the connection names that auth profile and
 `auth/tokens/<auth>.json` exists. No usage cache is required.
